@@ -55,6 +55,7 @@ _CHECKOUT_SOURCES = {
     "semantic": "语义按钮",
     "class": "按钮类名",
     "clickable": "可点击文本",
+    "text": "纯文案节点",
     "mixed": "多种来源",
     "none": "无",
 }
@@ -105,6 +106,21 @@ def _button_diagnostic(info: Any, label: str = "结算按钮", include_context: 
             parts.append(f"影子根 {shadows if shadows < 10 else '10+'}")
         if isinstance(cashier_blocked, bool):
             parts.append(f"收银台排除 {'是' if cashier_blocked else '否'}")
+        if state == "missing":
+            kw_count = info.get("keywordCount")
+            tag_counts = info.get("tagCounts")
+            if type(kw_count) is int and kw_count >= 0:
+                shown_kw = kw_count if kw_count < 10 else "10+"
+                tags_summary = ""
+                if isinstance(tag_counts, dict):
+                    valid_tags = [
+                        f"{t}:{v if v < 10 else '10+'}"
+                        for t in ("button", "a", "div", "span", "input", "other")
+                        if type((v := tag_counts.get(t))) is int and v > 0
+                    ]
+                    if valid_tags:
+                        tags_summary = f"({'/'.join(valid_tags)})"
+                parts.append(f"关键词节点 {shown_kw}{tags_summary}")
     return f"{label} {_CHECKOUT_STATES[state]}（{'，'.join(parts)}）"
 
 
@@ -237,7 +253,9 @@ class ScheduledCheckout(_CartCheckout):
             )
         else:
             data = self.page.evaluate("key => window.secKillScheduled(key)", self.key)
-        if not isinstance(data, dict) or data.get("error") or not data.get("items"):
+        if not isinstance(data, dict) or data.get("error") or (cart and not data.get("items")) or (
+            not cart and not data.get("quickSubmit")
+        ):
             code = data.get("error") if isinstance(data, dict) else None
             if cart:
                 message = _CART_ERRORS.get(code) if isinstance(code, str) else None
@@ -517,31 +535,26 @@ class ScheduledCheckout(_CartCheckout):
             on_order = _host(self.page.url) in _ORDERS
             if on_order and not entered_order:
                 entered_order = True
-                logger.info("淘宝已进入确认订单页，等待页面就绪")
-                self.set_phase(TaskStatus.FIRING, "已进入确认订单页，正在核对订单")
+                logger.info("淘宝已进入确认订单页，等待立即支付/立即结算/提交按钮就绪")
+                self.set_phase(TaskStatus.FIRING, "已进入确认订单页，正在定位立即支付/提交按钮")
             if state == "review" and self.accepted == "checkout" and on_order:
                 break
             self._pause(0.5)
-        logger.info("淘宝确认订单页已就绪，开始读取并核对订单明细")
-        order = self._snapshot()
-        if order["items"] != cart["items"]:
-            raise _Halt("订单商品、SKU、规格或数量与授权不一致")
-        if any(decision.get(field) and order.get(field) != decision[field] for field in ("address", "recipient")):
-            raise _Halt("订单收货信息与授权不一致")
-        try:
-            total = parse_limit(order["total"])
-        except ValueError:
-            raise _Halt("订单实付款异常") from None
-        if total > self.limit:
-            raise _Halt("含运费实付款超过上限")
-        logger.info("淘宝确认订单页初核通过，正在二次复核")
-        self._hint("订单初核通过，正在复核规格、收货信息和含运费实付款")
-        self._pause(0.5)
-        self._tick()
-        self._decision()
-        if self._state() != "review" or self._snapshot() != order:
-            raise _Halt("订单信息已变化")
-        logger.info("淘宝确认订单页二次复核通过")
+        raw_order = self._snapshot()
+        submit_diag = _button_diagnostic(raw_order.get("checkout"), label="提交按钮", include_context=True)
+        order = {"quickSubmit": True, "total": raw_order.get("total") or ""}
+        if order["total"]:
+            try:
+                total = parse_limit(order["total"])
+            except ValueError:
+                logger.warning("淘宝确认订单页实付金额格式未识别，按用户设置跳过金额核对（%s）", submit_diag)
+                order["total"] = ""
+            else:
+                if total > self.limit:
+                    raise _Halt("含运费实付款超过上限")
+                logger.info("淘宝确认订单页已定位提交按钮并通过实付上限检查（%s）", submit_diag)
+        else:
+            logger.info("淘宝确认订单页已定位提交按钮；实付金额未读出，按用户设置跳过明细核对（%s）", submit_diag)
         return order
 
     def _receipt(self) -> OrderResult:
@@ -558,6 +571,7 @@ class ScheduledCheckout(_CartCheckout):
             if state == "receipt" and self.accepted == "submit":
                 return self._advance(state)
             if state in {"cashier", "challenge", "login", "stock", "failed"}:
+                logger.info("淘宝提交后页面进入 %s 状态，停止自动操作，由本人核对并付款", state)
                 raise _Halt(_UNCERTAIN)
             self._pause(0.5)
 
@@ -576,7 +590,7 @@ class ScheduledCheckout(_CartCheckout):
             self._click("checkout", cart)
             order = self._review(cart, decision)
             if not self.auto:
-                return OrderResult(False, "dom", "演练通过，已核对订单，未提交", {"rehearsed": True})
+                return OrderResult(False, "dom", "演练通过：已进入确认订单页并定位到提交按钮，未提交", {"rehearsed": True})
             self._click("submit", order)
             return self._receipt()
         except (StepInterrupted, _Halt, Error) as exc:

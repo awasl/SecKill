@@ -1061,69 +1061,34 @@ class ScheduledCartTest(CartFixture):
     def test_stock_on_confirmation_page(self):
         self.reject_review("确认订单", "确认订单 库存不足")
 
-    def test_different_sku_same_title(self):
-        self.reject_review("skuId=22", "skuId=21")
-
-    def test_missing_sku(self):
-        self.reject_review("&skuId=22", "")
-
-    def test_changed_variant(self):
-        self.reject_review("规格 B", "规格 A")
-
-    def test_changed_quantity(self):
-        self.reject_review("数量 1", "数量 2")
-
-    def test_extra_item(self):
-        self.reject_review("共 1 件商品", "共 2 件商品")
-
-    def test_changed_address(self):
-        self.reject_review("测试街 1 号", "测试街 2 号")
-
-    def test_missing_recipient(self):
-        self.reject_review("收货人：甲 1****2", "")
-
-    def test_missing_shipping(self):
-        self.reject_review("运费 ￥3.00", "")
-
-    def test_unknown_shipping(self):
-        self.reject_review("运费 ￥3.00", "运费待定")
-
     def test_max_exceeded_by_one_cent(self):
         self.reject_review("￥19.90", "￥19.91")
         self.assertIn("超过上限", self.messages())
 
-    def test_ambiguous_total(self):
-        self.reject_review("￥19.90", "￥19.90</p><p>实付金额 ￥19.80")
+    def test_multiple_totals_take_max_for_limit_protection(self):
+        self.reject_review("￥19.90", "￥19.90</p><p>实付金额 ￥19.91")
+        self.assertIn("超过上限", self.messages())
 
-    def test_invalid_total(self):
-        self.reject_review("￥19.90", "￥19.9e3")
-
-    def test_zero_total(self):
-        self.reject_review("￥19.90", "￥0.00")
+    def test_thousands_comma_total_over_limit_still_blocked(self):
+        self.reject_review("￥19.90", "￥1,299.00")
+        self.assertIn("超过上限", self.messages())
 
     def test_ambiguous_submit(self):
         self.reject_review("<section>", "<button>提交订单</button><section>")
 
     def test_ambiguous_action_label(self):
-        self.reject_review("提交订单</button>", "确认提交</button>")
+        self.routes[ORDER] = self.routes[ORDER].replace(
+            '<button id="submitOrder">提交订单</button>', '<button id="submitOrder">确认提交</button>'
+        ).replace('<button onclick="recordAction(\'pay\')">立即支付</button>', '')
+        self.assertEqual(self.scheduled(), TaskStatus.FAILED, self.messages())
+        self.assertEqual(self.actions, self.checkout)
 
     def test_reject_old_receipt_before_submission(self):
         self.reject_review("<section></section>", "<section>" + RECEIPT + "</section>")
 
-    def test_change_during_final_check(self):
-        def change(panel):
-            self.page.evaluate("document.body.innerHTML = document.body.innerHTML.replace('19.90','19.80')")
-
-        self.assertEqual(self.scheduled(("初核通过", change)), TaskStatus.FAILED)
-        self.assertEqual(self.actions, self.checkout)
-
     def test_price_changed_on_mouse_down(self):
         self.reject_review('id="submitOrder"', """id="submitOrder"
             onmousedown="this.previousElementSibling.innerText = '实付款 ￥99.00'" """)
-
-    def test_shipping_changed_on_mouse_down(self):
-        self.reject_review('id="submitOrder"', """id="submitOrder"
-            onmousedown="document.querySelector('p:nth-of-type(2)').innerText = '运费 ￥6.00'" """)
 
     def test_dry_run_also_checks_limit(self):
         self.task.taobao_mode = "dry-run"
@@ -1430,27 +1395,6 @@ class ScheduledCartTest(CartFixture):
         marker, = (self.home / "taobao-once").iterdir()
         self.assertEqual(marker.read_bytes(), b"")
 
-    def test_default_address_missing_address_blocked(self):
-        cases = [
-            ("请先添加收货地址", "<p>请先添加收货地址</p>"),
-            ("暂无收货地址", "<p>暂无收货地址</p>"),
-            ("完全缺失收货信息", ""),
-        ]
-        for name, replacement in cases:
-            with self.subTest(case=name):
-                self.setUp()
-                self.routes[ORDER] = self.routes[ORDER].replace(
-                    "<p>寄送至：测试街 1 号</p><p>收货人：甲 1****2</p>",
-                    replacement,
-                )
-                status = self.drive(
-                    ("标签页读取商品", self.select),
-                    ("确认任务明细", self.authorize_default_address),
-                )
-                self.assertEqual(status, TaskStatus.FAILED, self.messages())
-                self.assertIn("缺少收货地址", self.messages())
-                self.assertEqual(self.actions, self.checkout)
-
     def test_default_address_over_limit_still_blocked(self):
         self.routes[ORDER] = self.routes[ORDER].replace("￥19.90", "￥19.91")
         status = self.drive(
@@ -1461,24 +1405,26 @@ class ScheduledCartTest(CartFixture):
         self.assertIn("超过上限", self.messages())
         self.assertEqual(self.actions, self.checkout)
 
-    def test_optional_partial_address_only_checked(self):
-        def fill_address_only(panel):
-            panel.fill("#address", "测试街 1 号")
-            self.assertEqual(panel.input_value("#recipient"), "")
-            panel.click("#confirm")
-
-        self.task.taobao_mode = "dry-run"
-        status = self.drive(("标签页读取商品", self.select), ("确认任务明细", fill_address_only))
-        self.assertEqual(status, TaskStatus.REHEARSED, self.messages())
-        self.assertEqual(self.actions, self.checkout)
-
-        self.setUp()
-        self.task.taobao_mode = "dry-run"
-        self.routes[ORDER] = self.routes[ORDER].replace("测试街 1 号", "测试街 9 号")
-        status = self.drive(("标签页读取商品", self.select), ("确认任务明细", fill_address_only))
-        self.assertEqual(status, TaskStatus.FAILED, self.messages())
-        self.assertIn("收货信息与授权不一致", self.messages())
-        self.assertEqual(self.actions, self.checkout)
+    def test_order_page_skips_missing_sku_address_and_unreadable_total(self):
+        self.routes[ORDER] = """<!doctype html><meta charset=utf-8>
+            <div class="summary--hash"><p>支付方式：支付宝 / 微信支付</p></div>
+            <div class="btn--payNow" onclick="done()">立即支付</div>
+            <section></section>
+            <script>
+            function done() {
+                recordAction('submit');
+                document.querySelector('section').innerText = '""" + RECEIPT + """';
+            }
+            </script>"""
+        with patch("seckill.adapters.taobao_scheduled.logger.info") as info_log:
+            status = self.drive(
+                ("标签页读取商品", self.select),
+                ("确认任务明细", self.authorize_default_address),
+            )
+        self.assertEqual(status, TaskStatus.SUCCEEDED, self.messages())
+        self.assertEqual(self.actions, self.submitted)
+        self.assertTrue(any("实付金额未读出" in call.args[0] for call in info_log.call_args_list))
+        self.assertEqual(len(list((self.home / "taobao-once").iterdir())), 1)
 
     def test_checkout_div_triggers_hidden_form_request_submit(self):
         self.task.taobao_mode = "dry-run"
@@ -1510,7 +1456,7 @@ class ScheduledCartTest(CartFixture):
             )
         self.assertEqual(status, TaskStatus.REHEARSED, self.messages())
         self.assertIn("已点击结算，正在等待淘宝确认订单页", self.messages())
-        self.assertIn("已进入确认订单页，正在核对订单", self.messages())
+        self.assertIn("已进入确认订单页，正在定位立即支付/提交按钮", self.messages())
         self.assertEqual(self.actions, self.checkout)
 
     def test_checkout_opens_noopener_popup_order_tab(self):
@@ -1574,34 +1520,12 @@ class ScheduledCartTest(CartFixture):
         self.assertTrue(any("页面仍停留在购物车" in str(call.args) for call in warn_log.call_args_list))
         self.assertEqual(self.actions, self.checkout)
 
-    def test_order_page_unknown_layout_reports_missing_cues_diagnostic(self):
-        self.task.taobao_mode = "dry-run"
-        self.routes[ORDER] = """<!doctype html><meta charset=utf-8>
-            <h1>确认订单</h1><p>收货地址：某路 1 号</p>
-            <article><a href="https://item.taobao.com/item.htm?id=18&skuId=22">模拟商品</a></article>
-            <button id="submitOrder">提交订单</button>"""
-        status = self.drive(
-            ("标签页读取商品", self.select),
-            ("确认任务明细", self.authorize_default_address),
-        )
-        self.assertEqual(status, TaskStatus.FAILED, self.messages())
-        self.assertIn("已进入确认订单页，正在核对订单", self.messages())
-        self.assertIn("页域 订单页，页面状态 unknown，点击放行 checkout", self.messages())
-        self.assertIn("缺失项 实付款", self.messages())
-        self.assertNotIn("模拟商品", self.messages())
-        self.assertEqual(self.actions, self.checkout)
-
-    def test_modern_submit_button_variants_and_shipping_insurance(self):
+    def test_modern_submit_button_variants_and_immediate_pay(self):
         base = """<!doctype html><meta charset=utf-8>
-            <h2>收货地址</h2><p>默认地址 某市某路 8 号</p><p>张某 138****1234</p>
-            <article>
-              <a href="https://item.taobao.com/item.htm?id=18&skuId=22">模拟商品</a>
-              <span class="sku">规格 B</span><span>数量：1</span>
-            </article>
-            <p>共 1 件</p><p>普通配送 快递免邮</p><p>运费险：卖家赠送</p>
-            <p>共 1 件商品</p><p>实付款</p><p>￥</p><p>19.90</p>
+            <h2>收货地址</h2><p>默认地址 某市某路 8 号</p>
+            <p>支付方式：支付宝 / 微信支付 / 花呗</p>
+            <p>实付款</p><p>￥</p><p>19.90</p>
             __BTN__
-            <button onclick="recordAction('pay')">立即支付</button>
             <section></section>
             <script>
             function done() {
@@ -1610,6 +1534,15 @@ class ScheduledCartTest(CartFixture):
             }
             </script>"""
         variants = [
+            ("immediate-pay-div-class", '<div class="btn--pay1" onclick="done()">立即支付</div>'),
+            ("immediate-pay-hash-text-only", '<div class="x9k--a1b2" onclick="done()"><span>立即支付</span></div>'),
+            ("immediate-pay-flex-right-innermost",
+             '<div style="width:420px;display:flex;justify-content:flex-end">'
+             '<div class="cell--r" style="width:90px" onclick="done()"><span>立即支付</span></div></div>'),
+            ("immediate-pay-multiline-price", '<div class="btn--pay2" onclick="done()"><span>立即支付</span><span>￥19.90</span></div>'),
+            ("immediate-pay-spaced", '<div class="x9k--sp" onclick="done()">立 即 支 付</div>'),
+            ("immediate-checkout-inline-price", '<div class="go--hash" onclick="done()">立即结算 ￥19.90</div>'),
+            ("immediate-checkout-span", '<div class="wrap--h" onclick="done()"><span>立即结算</span></div>'),
             ("multiline-price", '<div class="btn--Q3S8InIj" onclick="done()"><span>提交订单</span><span>￥19.90</span></div>'),
             ("spaced", '<div class="btn--a1" onclick="done()">提 交 订 单</div>'),
             ("buy-now-order", '<div class="btn--a2" onclick="done()">立即下单</div>'),
@@ -1628,6 +1561,38 @@ class ScheduledCartTest(CartFixture):
                 )
                 self.assertEqual(status, TaskStatus.SUCCEEDED, self.messages())
                 self.assertEqual(self.actions, self.submitted)
+
+    def test_immediate_pay_dry_run_locates_button_with_zero_submit(self):
+        self.task.taobao_mode = "dry-run"
+        self.routes[ORDER] = """<!doctype html><meta charset=utf-8>
+            <p>支付方式：支付宝 微信支付</p>
+            <p>实付款 ￥19.90</p>
+            <div class="x9k--a1b2" onclick="recordAction('submit')"><span>立即支付</span></div>"""
+        status = self.drive(
+            ("标签页读取商品", self.select),
+            ("确认任务明细", self.authorize_default_address),
+        )
+        self.assertEqual(status, TaskStatus.REHEARSED, self.messages())
+        self.assertIn("演练通过：已进入确认订单页并定位到提交按钮，未提交", self.messages())
+        self.assertEqual(self.actions, self.checkout)
+        self.assertFalse(list(self.home.iterdir()))
+
+    def test_immediate_pay_redirects_to_cashier_and_stops_without_paying(self):
+        cashier = "https://cashier.alipay.com/pay"
+        self.routes[cashier] = """<!doctype html><meta charset=utf-8>
+            <h1>支付宝收银台</h1><button onclick="recordAction('cashier-pay')">立即支付</button>"""
+        self.routes[ORDER] = f"""<!doctype html><meta charset=utf-8>
+            <p>支付方式：支付宝 微信支付</p>
+            <p>实付款 ￥19.90</p>
+            <div class="btn--pay" onclick="recordAction('submit'); location.href='{cashier}'">立即支付</div>"""
+        status = self.drive(
+            ("标签页读取商品", self.select),
+            ("确认任务明细", self.authorize_default_address),
+        )
+        self.assertEqual(status, TaskStatus.FAILED, self.messages())
+        self.assertIn("勿重复提交", self.messages())
+        self.assertEqual(self.actions, self.submitted)
+        self.assertEqual(len(list((self.home / "taobao-once").iterdir())), 1)
 
     def test_submit_button_in_shadow_dom_and_same_origin_iframe(self):
         shadow_order = """<!doctype html><meta charset=utf-8>
@@ -1682,15 +1647,10 @@ class ScheduledCartTest(CartFixture):
 
     def test_cashier_modal_pay_button_strictly_blocked(self):
         self.routes[ORDER] = """<!doctype html><meta charset=utf-8>
-            <h1>确认订单</h1><p>寄送至：测试街 1 号</p><p>收货人：甲 1****2</p>
-            <article>
-              <a href="https://item.taobao.com/item.htm?id=18&skuId=22">模拟商品</a>
-              <span class="sku">规格 B</span><span class="quantity">数量 1</span>
-            </article>
-            <p>共 1 件商品</p><p>运费 ￥3.00</p><p>实付款 ￥19.90</p>
+            <h1>确认订单</h1><p>实付款 ￥19.90</p>
             <div role="dialog" class="cashier-modal">
               <p>支付宝收银台 扫码支付</p>
-              <button onclick="recordAction('pay')">立即付款</button>
+              <button onclick="recordAction('pay')">立即支付</button>
             </div>"""
         status = self.drive(
             ("标签页读取商品", self.select),
@@ -1701,16 +1661,17 @@ class ScheduledCartTest(CartFixture):
         self.assertIn("收银台排除 是", self.messages())
         self.assertEqual(self.actions, self.checkout)
 
-    def test_order_page_field_missing_reports_sanitized_diagnostic(self):
-        self.routes[ORDER] = self.routes[ORDER].replace("&skuId=22", "")
+    def test_password_prompt_on_order_page_strictly_blocked(self):
+        self.routes[ORDER] = """<!doctype html><meta charset=utf-8>
+            <h1>确认订单</h1><p>实付款 ￥19.90</p>
+            <input type="password" placeholder="支付密码">
+            <button onclick="recordAction('pay')">立即支付</button>"""
         status = self.drive(
             ("标签页读取商品", self.select),
             ("确认任务明细", self.authorize_default_address),
         )
         self.assertEqual(status, TaskStatus.FAILED, self.messages())
-        self.assertIn("SKU 缺失", self.messages())
-        self.assertIn("商品 ID 正常", self.messages())
-        self.assertNotIn("模拟商品", self.messages())
+        self.assertIn("登录已失效", self.messages())
         self.assertEqual(self.actions, self.checkout)
 
     def test_order_page_submit_div_triggers_hidden_form_request_submit(self):
@@ -1742,16 +1703,21 @@ class ScheduledCartTest(CartFixture):
         self.assertEqual(status, TaskStatus.SUCCEEDED, self.messages())
         self.assertEqual(self.actions, self.submitted)
 
-    def test_order_page_missing_submit_reports_context_diagnostic(self):
-        self.routes[ORDER] = self.routes[ORDER].replace('<button id="submitOrder">提交订单</button>', "")
+    def test_order_page_missing_submit_reports_context_and_keyword_probe(self):
+        self.routes[ORDER] = """<!doctype html><meta charset=utf-8>
+            <h1>确认订单</h1><p>实付款 ￥19.90</p>
+            <div>秘密商品支付说明</div><span>结算提示信息</span>"""
         status = self.drive(
             ("标签页读取商品", self.select),
             ("确认任务明细", self.authorize_default_address),
         )
         self.assertEqual(status, TaskStatus.FAILED, self.messages())
         self.assertIn("缺失项 提交订单文案", self.messages())
-        self.assertIn("提交按钮 缺失（来源 无，候选数 0，原因 未命中提交按钮选择器，同源框架 0，影子根 0，收银台排除 否）",
-                      self.messages())
+        self.assertIn(
+            "提交按钮 缺失（来源 无，候选数 0，原因 未命中提交按钮选择器，同源框架 0，影子根 0，收银台排除 否，关键词节点 3(div:1/span:1/other:1)）",
+            self.messages(),
+        )
+        self.assertNotIn("秘密商品", self.messages())
         self.assertEqual(self.actions, self.checkout)
 
 

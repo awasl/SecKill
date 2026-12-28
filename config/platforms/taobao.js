@@ -49,11 +49,13 @@
     const checkoutSub = /^(?:[（(]\d+[）)]|\d+件|(?:共|立|已|预计|约)?(?:减|省|优惠)[¥￥]?\d+(?:\.\d{1,2})?元?|含优惠|领券立减.*)$/;
     const presaleLabel = /^(?:未开售|待开售|即将开售|即将开抢|暂不可结算|开售提醒|即将开始|(?:\d+天)?\d{1,2}[:：]\d{2}(?:[:：]\d{2})?后?开(?:售|抢)|距开(?:售|抢).*)$/;
     const presaleHint = /未开售|待开售|即将开售|即将开抢|即将开始|距开售|距开抢|后开售|后开抢|尚未开售|暂未开售|暂不可结算|开售提醒|\d{1,2}[:：]\d{2}\s*开(?:售|抢)/;
-    const submit = /^(?:提交订单|确认提交订单|确认提交|立即下单|确认下单|提交并付款|提交订单并付款|确认并付款)$/;
-    const primarySubmitLabel = /^(?:确认)?(?:提交订单|立即下单|确认下单|提交并付款|提交订单并付款|确认并付款)(?:[（(]\d+[）)])?$/;
-    const paySubmitLabel = /^(?:立即付款|去付款)(?:[（(]\d+[）)])?$/;
-    const submitSub = /^(?:[（(]\d+[）)]|\d+件|共\d+件|(?:实付|共|含运费)?[¥￥]\d[\d,]*(?:\.\d{1,2})?)$/;
-    const cashierPageText = /支付宝收银台|收银台|扫码支付|扫一扫付款|支付密码|输入密码|确认支付密码|刷脸支付|请使用支付宝|微信支付/;
+    const submit = /^(?:提交订单|确认提交订单|确认提交|立即结算|去结算|确认结算|立即下单|确认下单|提交并付款|提交订单并付款|确认并付款)$/;
+    const submitTail = '(?:[（(](?:\\d+|(?:实付|共|含运费)?[¥￥]?\\d[\\d,]*(?:\\.\\d{1,2})?元?)[）)]|\\d+件|共\\d+件|(?:实付|共|含运费)?[¥￥]\\d[\\d,]*(?:\\.\\d{1,2})?元?)*';
+    const primarySubmitLabel = new RegExp(`^(?:确认)?(?:提交订单|立即结算|去结算|确认结算|立即下单|确认下单|提交并付款|提交订单并付款|确认并付款)${submitTail}$`);
+    const paySubmitLabel = new RegExp(`^(?:立即付款|去付款|立即支付|去支付)${submitTail}$`);
+    const submitSub = /^(?:[（(](?:\d+|(?:实付|共|含运费)?[¥￥]?\d[\d,]*(?:\.\d{1,2})?元?)[）)]|\d+件|共\d+件|(?:实付|共|含运费)?[¥￥]\d[\d,]*(?:\.\d{1,2})?元?)$/;
+    const cashierModalText = /支付宝收银台|收银台|扫码支付|扫一扫付款|支付密码|输入密码|确认支付密码|刷脸支付/;
+    const cashierScreenText = /支付宝收银台|扫码支付|扫一扫付款|支付密码|输入支付密码|确认支付密码|刷脸支付/;
     const orderConfirmHosts = ['buy.taobao.com', 'buy.tmall.com'];
     const receipt = /^(?:订单提交成功|下单成功|订单创建成功)[！!。]?(?:订单(?:编号|号)[：:]?\d{8,})?$/;
     const orderNumber = /订单(?:编号|号)[：:]?\d{8,}/;
@@ -90,11 +92,11 @@
     const isButtonClass = el => {
         if (!el?.classList?.length) return false;
         return [...el.classList].some(cls =>
-            /(?:^|[-_])(?:btn|button)(?:$|[-_]|--)|(?:submit|checkout|settle|go|pay|order)[-_]?(?:btn|button)|(?:submitbtn|submitorder|checkoutbtn|settlebtn|gobtn|paybtn)/i.test(cls) &&
-            !/(?:btn|button)[-_]?(?:group|wrap|wrapper|box|bar|list|area|container|row|panel|holder|text|label|icon)/i.test(cls)
+            (/(?:^|[-_])(?:btn|button)(?:$|[-_]|--)|(?:^|[-_])(?:submit|go|checkout|settle)(?:--|$)|(?:submit|checkout|settle|go|pay|order)[-_]?(?:btn|button)|(?:submitbtn|submitorder|checkoutbtn|settlebtn|gobtn|paybtn)/i.test(cls)) &&
+            !/(?:btn|button|submit|go|checkout|settle)[-_]?(?:group|wrap|wrapper|box|bar|list|area|container|row|panel|holder|text|label|icon|detail|info|card|header|title)/i.test(cls)
         );
     };
-    const sourceRank = {id: 4, semantic: 3, class: 2, clickable: 1};
+    const sourceRank = {id: 4, semantic: 3, class: 2, clickable: 1, text: 0};
     function buttonSource(el, cartPage) {
         if (cartPage ? (el.id === 'J_Go' || el.id === 'J_SmallSubmit') : el.id === 'submitOrder') return 'id';
         if (isSemanticButton(el)) return 'semantic';
@@ -125,13 +127,15 @@
     }
     function isCashierContext(el, kind, pageText) {
         if (['cashier.alipay.com', 'excashier.alipay.com', 'pay.taobao.com'].includes(location.host)) return true;
+        const doc = el.ownerDocument || document;
+        if ([...doc.querySelectorAll('input[type="password"]')].some(visible)) return true;
         const modal = closestDeep(el, '[role="dialog"], [class*="modal" i], [class*="dialog" i], [class*="cashier" i]');
-        if (modal && cashierPageText.test(compact(modal.innerText || ''))) return true;
+        if (modal && cashierModalText.test(compact(modal.innerText || ''))) return true;
         const frameDoc = el.ownerDocument;
-        if (frameDoc && frameDoc !== document && cashierPageText.test(compact(frameDoc.body?.innerText || '')))
+        if (frameDoc && frameDoc !== document && cashierModalText.test(compact(frameDoc.body?.innerText || '')))
             return true;
         if (kind === 'pay-submit') {
-            if (!orderConfirmHosts.includes(location.host) || cashierPageText.test(pageText)) return true;
+            if (!orderConfirmHosts.includes(location.host) || cashierScreenText.test(pageText)) return true;
         }
         return false;
     }
@@ -201,9 +205,9 @@
             const members = group.map(idx => entries[idx]);
             const topRank = Math.max(...members.map(m => sourceRank[m.source]));
             const top = members.filter(m => sourceRank[m.source] === topRank);
-            const winner = topRank >= 2
-                ? (top.find(m => !top.some(o => o !== m && containsDeep(m.el, o.el))) || top[0])
-                : (top.find(m => !top.some(o => o !== m && containsDeep(o.el, m.el))) || top[0]);
+            const winner = topRank === 1
+                ? (top.find(m => !top.some(o => o !== m && containsDeep(o.el, m.el))) || top[0])
+                : (top.find(m => !top.some(o => o !== m && containsDeep(m.el, o.el))) || top[0]);
             result.push(winner);
         }
         return result;
@@ -252,32 +256,69 @@
         }
         return {state: 'ready', source: cand.source, count: 1, reason: 'none', button: cand.el};
     }
+    function keywordProbe(nodes) {
+        const tagCounts = {};
+        let keywordCount = 0;
+        const allowedTags = new Set(['button', 'a', 'div', 'span', 'input']);
+        for (const el of nodes) {
+            if (isContainerGuard(el)) continue;
+            const isLeaf = !el.children?.length || el.matches?.('button, a, input');
+            if (!isLeaf) continue;
+            const raw = buttonText(el);
+            if (!raw || raw.length > 30) continue;
+            if (!/结算|提交|下单|付款|支付/.test(compact(raw))) continue;
+            keywordCount++;
+            const rawTag = (el.tagName || '').toLowerCase();
+            const tag = allowedTags.has(rawTag) ? rawTag : 'other';
+            tagCounts[tag] = (tagCounts[tag] || 0) + 1;
+        }
+        return {keywordCount, tagCounts};
+    }
+
     function locateSubmitButton() {
         const pageText = compact(document.body?.innerText || '');
         const {nodes, iframes, shadows} = scanVisible(document, true);
         const primary = [];
+        const primaryTextOnly = [];
         const paySubmit = [];
+        const payTextOnly = [];
         let cashierBlocked = false;
+        const onOrderConfirm = orderConfirmHosts.includes(location.host);
         for (const el of nodes) {
             if (isContainerGuard(el)) continue;
             const kind = classifySubmitLabel(el);
             if (!kind) continue;
-            const source = buttonSource(el, false);
+            let source = buttonSource(el, false);
+            if (!source && el.matches?.('div, span') && (kind === 'primary' || (kind === 'pay-submit' && onOrderConfirm))) {
+                source = 'text';
+            }
             if (!source) continue;
             if (isCashierContext(el, kind, pageText)) {
                 cashierBlocked = true;
                 continue;
             }
-            if (kind === 'primary') primary.push({el, source, kind});
-            else paySubmit.push({el, source, kind});
+            if (kind === 'primary') {
+                if (source === 'text') primaryTextOnly.push({el, source, kind});
+                else primary.push({el, source, kind});
+            } else {
+                if (source === 'text') payTextOnly.push({el, source, kind});
+                else paySubmit.push({el, source, kind});
+            }
         }
         const primaryCollapsed = collapseNested(primary);
-        const payCollapsed = collapseNested(paySubmit);
-        const candidates = primaryCollapsed.length ? primaryCollapsed : payCollapsed;
+        const textCollapsed = primaryCollapsed.length ? [] : collapseNested(primaryTextOnly);
+        const payCollapsed = (primaryCollapsed.length || textCollapsed.length) ? [] : collapseNested(paySubmit);
+        const payTextCollapsed = (primaryCollapsed.length || textCollapsed.length || payCollapsed.length)
+            ? [] : collapseNested(payTextOnly);
+        const candidates = primaryCollapsed.length ? primaryCollapsed
+            : textCollapsed.length ? textCollapsed
+            : payCollapsed.length ? payCollapsed : payTextCollapsed;
         const meta = {iframes, shadows, cashierBlocked};
-        if (!candidates.length)
+        if (!candidates.length) {
+            const probe = keywordProbe(nodes);
             return {state: 'missing', source: 'none', count: 0,
-                    reason: cashierBlocked ? 'cashier-blocked' : 'not-found', button: null, ...meta};
+                    reason: cashierBlocked ? 'cashier-blocked' : 'not-found', button: null, ...meta, ...probe};
+        }
         if (candidates.length > 1)
             return {state: 'ambiguous', source: summarizeSource(candidates), count: candidates.length,
                     reason: 'multiple', button: null, ...meta};
@@ -314,15 +355,23 @@
                     return best;
                 }
             } else {
+                const onOrderConfirm = orderConfirmHosts.includes(location.host);
                 const text = compact(buttonText(node));
-                const isSubmit = Boolean(classifySubmitLabel(node)) || submit.test(text) || node.id === 'submitOrder';
-                if (isSubmit && buttonSource(node, false)) {
+                const kind = classifySubmitLabel(node);
+                const isSubmit = Boolean(kind) || submit.test(text) || node.id === 'submitOrder';
+                let src = isSubmit ? buttonSource(node, false) : '';
+                if (!src && node.matches?.('div, span') && (kind === 'primary' || (kind === 'pay-submit' && onOrderConfirm)))
+                    src = 'text';
+                if (src) {
                     let best = node;
-                    let bestRank = sourceRank[buttonSource(node, false)];
+                    let bestRank = sourceRank[src];
                     for (let up = parentDeep(node); up && up.nodeType === 1 && up !== doc.body && !isContainerGuard(up); up = parentDeep(up)) {
                         const upText = compact(buttonText(up));
-                        const upSubmit = Boolean(classifySubmitLabel(up)) || submit.test(upText) || up.id === 'submitOrder';
-                        const upSrc = upSubmit ? buttonSource(up, false) : '';
+                        const upKind = classifySubmitLabel(up);
+                        const upSubmit = Boolean(upKind) || submit.test(upText) || up.id === 'submitOrder';
+                        let upSrc = upSubmit ? buttonSource(up, false) : '';
+                        if (!upSrc && up.matches?.('div, span') && (upKind === 'primary' || (upKind === 'pay-submit' && onOrderConfirm)))
+                            upSrc = 'text';
                         if (!upSrc) continue;
                         const rank = sourceRank[upSrc];
                         if (rank > bestRank || (bestRank === 1 && rank === 1)) {
@@ -431,6 +480,10 @@
         }
         if (unavailable.test(text)) return 'stock';
         const checks = reviewChecks(text);
+        if (installScheduled) {
+            if (!checks.submitCue) return 'unknown';
+            return 'review';
+        }
         if (!checks.amount || !checks.header || !checks.item || !checks.submitCue) return 'unknown';
         if (!reviewedAmount) reviewedAmount = checks.amount;
         return reviewedAmount === checks.amount ? 'review' : 'changed';
@@ -442,7 +495,9 @@
         const item = /商品信息|商品明细|商品清单|宝贝|数量|规格|小计|共\d+件/.test(text) ||
             [...document.querySelectorAll('a[href*="item.taobao.com"], a[href*="detail.tmall.com"]')].some(visible);
         const foundSubmit = locateSubmitButton();
-        const submitCue = foundSubmit.state !== 'missing' || /提交订单|确认提交/.test(text);
+        const submitCue = installScheduled
+            ? (foundSubmit.state === 'ready' || foundSubmit.state === 'ambiguous')
+            : (foundSubmit.state !== 'missing' || /提交订单|确认提交/.test(text));
         return {amount, header, item, submitCue, foundSubmit};
     }
 
@@ -450,9 +505,11 @@
         if (!document.body) return {missing: ['body'], submit: null};
         const checks = reviewChecks(compact(document.body.innerText));
         const missing = [];
-        if (!checks.amount) missing.push('amount');
-        if (!checks.header) missing.push('header');
-        if (!checks.item) missing.push('item');
+        if (!installScheduled) {
+            if (!checks.amount) missing.push('amount');
+            if (!checks.header) missing.push('header');
+            if (!checks.item) missing.push('item');
+        }
         if (!checks.submitCue) missing.push('submit');
         const found = checks.foundSubmit;
         return {
@@ -465,6 +522,8 @@
                 iframes: found.iframes,
                 shadows: found.shadows,
                 cashierBlocked: Boolean(found.cashierBlocked),
+                keywordCount: found.keywordCount ?? 0,
+                tagCounts: found.tagCounts || {},
             },
         };
     };

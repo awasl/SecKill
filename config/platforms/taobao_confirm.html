@@ -22,9 +22,9 @@
 <p id="expiry"></p>
 <button id="read">读取所选商品</button>
 <section hidden>
-  <p>默认直接使用淘宝账号的默认收货信息，以下两项均可留空。如需额外核对，可按淘宝确认页显示选填（保留脱敏符号，省略字段名，仅在本次任务中比对）。</p>
-  <label>寄送至（可选，留空默认使用淘宝账号默认收货信息）<input id="address" autocomplete="off" spellcheck="false" placeholder="留空默认使用淘宝账号默认收货信息"></label>
-  <label>收货人（可选，留空默认使用淘宝账号默认收货信息）<input id="recipient" autocomplete="off" spellcheck="false" placeholder="留空默认使用淘宝账号默认收货信息"></label>
+  <p>到点将严格复核购物车所选商品并点击结算，进入确认订单页后直接定位立即支付/立即结算/提交按钮（默认使用淘宝账号默认收货地址；若读出实付款且超上限仍会拦截，进入收银台或密码/扫码弹窗立即停止）。</p>
+  <label>寄送至（可选，默认留空）<input id="address" autocomplete="off" spellcheck="false" placeholder="默认留空，直接使用淘宝默认收货地址"></label>
+  <label>收货人（可选，默认留空）<input id="recipient" autocomplete="off" spellcheck="false" placeholder="默认留空，直接使用淘宝默认收货地址"></label>
   <button id="confirm"></button>
 </section>
 <button id="cancel">取消任务</button>

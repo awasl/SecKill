@@ -158,74 +158,13 @@
         return {items, rows};
     }
 
-    // 限定到最小的完整商品行，同一行的图片和标题可能各有一个链接。
-    function hasQuantityCue(row) {
-        if (shown(row, quantities).length) return true;
-        return shown(row, 'span, div, p, label, output, td').some(el =>
-            !el.querySelector('input, button, a') && quantityLabel.test(el.innerText.trim()));
-    }
-
-    function readOrder() {
-        const rows = new Set();
-        const foundLinks = links(document);
-        for (const link of foundLinks) {
-            let row = link.parentElement;
-            while (row && row !== document.body &&
-                   !(shown(row, specs).length && hasQuantityCue(row))) row = row.parentElement;
-            if (!row || row === document.body) return {error: '订单中存在无法核对的商品'};
-            rows.add(row);
-        }
-        const items = [];
-        for (const row of rows) {
-            const parsed = readItem(row);
-            if (parsed.error) return {error: 'order-item', fields: parsed.fields};
-            items.push(parsed.item);
-        }
-        if (!items.length) return {error: '订单商品 ID、SKU、规格或数量不明确'};
-        const text = compact(document.body.innerText);
-        const counts = [...text.matchAll(/共(?:计)?(\d+)件(?:商品|宝贝)?/g)].map(m => Number(m[1]));
-        const expectedTotal = items.reduce((sum, item) => sum + item.quantity, 0);
-        if (!counts.length || counts.some(n => n !== expectedTotal))
-            return {error: '订单商品总件数缺失或不一致'};
-
-        const lines = document.body.innerText.split('\n').map(clean);
-        const field = re => {
-            const hits = lines.filter(line => re.test(line));
-            return hits.length === 1 ? hits[0].replace(re, '').trim() : '';
-        };
-        const address = field(/^(?:寄送至|收货地址)\s*[：:]\s*/);
-        const recipient = field(/^收货人\s*[：:]\s*/);
-        const missingPrompt = /暂无收货地址|无收货地址|没有收货地址|您还没有收货地址|未设置收货地址|收货地址为空|请先?(?:添加|新增|设置|填写|选择)收货地址/;
-        const placeholder = /请选择|待填写|请填写|新增地址|请添加|无收货地址/;
-        if (missingPrompt.test(text) || placeholder.test(address + recipient))
-            return {error: '订单缺少收货地址，请先在淘宝设置默认收货地址'};
-        const hasPhoneLine = lines.some(line => !/实付|应付|需付款|合计|运费|商品|订单号|数量/.test(line) &&
-            /(?:1\d{2}\*{4}\d{4}|1[3-9]\d{9}|\d[\d *-]{3,}\d)/.test(line));
-        const hasAddress = Boolean(address) || Boolean(recipient && /\d[\d *-]{3,}\d/.test(recipient)) ||
-            (/收货地址|默认地址|寄送至/.test(text) && hasPhoneLine);
-        if (!hasAddress)
-            return {error: '订单缺少收货地址，请先在淘宝设置默认收货地址'};
+    // 确认订单页按用户指令直奔立即支付/立即结算/提交按钮，只做轻量级实付金额读取供上限保护。
+    function tryReadOrderTotal() {
+        const lines = (document.body?.innerText || '').split('\n').map(clean);
         const compactLines = lines.map(compact).filter(Boolean);
-        const shippingValOnly = /^(?:包邮|免运费|免邮|快递包邮|快递免邮|[￥¥]\d+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?元)$/;
-        const mergedShipping = [];
-        for (let i = 0; i < compactLines.length; i++) {
-            if (/^运费[：:]?$/.test(compactLines[i]) && i + 1 < compactLines.length &&
-                shippingValOnly.test(compactLines[i + 1])) {
-                mergedShipping.push(compactLines[i] + compactLines[i + 1]);
-                i++;
-            } else {
-                mergedShipping.push(compactLines[i]);
-            }
-        }
-        const shipping = mergedShipping.filter(line => /运费|包邮|免邮/.test(line) &&
-            !/实付|应付|需付款|支付金额|运费险/.test(line));
-        if (!shipping.length || shipping.some(line =>
-            !/^(?:(?:普通配送)?(?:快递)?(?:包邮|免运费|免邮)|运费[：:]?(?:包邮|免运费|免邮|[￥¥]\d+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?元))$/.test(line)) ||
-            /待计算|计算中|加载中|到付|定金|尾款/.test(text))
-            return {error: '无法确认含运费的最终实付款'};
         const totalLabelOnly = /^(?:实付款?|应付(?:金额|款)?|实付金额|需付款|支付金额)(?:[（(][^）)]{1,12}[）)])?[：:]?$/;
-        const currencyOnly = /^[¥￥]\d+(?:\.\d{1,2})?$/;
-        const numberOnly = /^\d+(?:\.\d{1,2})?$/;
+        const currencyOnly = /^[¥￥]\d[\d,]*(?:\.\d{1,2})?$/;
+        const numberOnly = /^\d[\d,]*(?:\.\d{1,2})?$/;
         const merged = [];
         for (let i = 0; i < compactLines.length; i++) {
             if (totalLabelOnly.test(compactLines[i]) && i + 1 < compactLines.length &&
@@ -241,10 +180,26 @@
             }
         }
         const totals = merged.filter(line => /实付|应付金额|需付款|应付款|支付金额/.test(line));
-        if (totals.length !== 1) return {error: '最终实付款缺失或有歧义'};
-        const amount = totals[0].match(/^(?:实付款?|应付(?:金额|款)?|实付金额|需付款|支付金额)(?:[（(][^）)]{1,12}[）)])?[：:]?[¥￥](\d+(?:\.\d{1,2})?)$/);
-        if (!amount) return {error: '最终实付款格式异常'};
-        return {items, address, recipient, shipping, total: amount[1]};
+        const values = [];
+        for (const line of totals) {
+            const match = line.match(/^(?:实付款?|应付(?:金额|款)?|实付金额|需付款|支付金额)(?:[（(][^）)]{1,12}[）)])?[：:]?[¥￥](\d[\d,]*(?:\.\d{1,2})?)$/);
+            if (match) values.push(match[1].replace(/,/g, ''));
+        }
+        if (!values.length) return '';
+        let best = values[0];
+        let bestVal = Number(best);
+        for (const val of values.slice(1)) {
+            const num = Number(val);
+            if (num > bestVal) {
+                best = val;
+                bestVal = num;
+            }
+        }
+        return best;
+    }
+
+    function readOrder() {
+        return {quickSubmit: true, total: tryReadOrderTotal()};
     }
 
     function inspect(allowPresaleDisabled = false) {
@@ -253,9 +208,11 @@
         if (raw.error) return raw;
         const rows = raw.rows || [];
         const data = cart ? {items: raw.items} : raw;
-        const keys = data.items.map(item => item.id + '/' + item.sku);
-        if (new Set(keys).size !== keys.length) return {error: cart ? 'duplicate' : '同一 SKU 存在重复商品行'};
-        data.items.sort((a, b) => (a.id + '/' + a.sku).localeCompare(b.id + '/' + b.sku));
+        if (cart) {
+            const keys = data.items.map(item => item.id + '/' + item.sku);
+            if (new Set(keys).size !== keys.length) return {error: 'duplicate'};
+            data.items.sort((a, b) => (a.id + '/' + a.sku).localeCompare(b.id + '/' + b.sku));
+        }
         const found = cart ? locateCartCheckout(rows) : locateSubmitButton();
         const checkoutInfo = {
             state: found.state,
@@ -265,6 +222,8 @@
             iframes: found.iframes || 0,
             shadows: found.shadows || 0,
             cashierBlocked: Boolean(found.cashierBlocked),
+            keywordCount: found.keywordCount || 0,
+            tagCounts: found.tagCounts || {},
         };
         if (cart) {
             if (found.state === 'missing') return {error: 'checkout-missing', checkout: checkoutInfo};
@@ -362,7 +321,7 @@
         if (!expected) {
             // 只有完整核对成功后才锁定选择，读取失败时允许本人重新勾选。
             if (cart) frozen = true;
-            return cart ? {items: view.data.items, checkout: view.checkout} : view.data;
+            return cart ? {items: view.data.items, checkout: view.checkout} : {...view.data, checkout: view.checkout};
         }
         if (!view.data || !view.button || view.checkout?.state !== 'ready' ||
             pending || JSON.stringify(view.data) !== JSON.stringify(expected)) return null;
