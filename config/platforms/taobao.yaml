@@ -1,4 +1,4 @@
-# 淘宝使用可见浏览器中的人工确认流程，逻辑见 taobao.js 和 TaobaoAdapter。
+# 淘宝使用可见浏览器，默认人工确认。定时模式需要提前授权。
 platform:
   id: taobao
   name: 淘宝

@@ -1,4 +1,4 @@
-"""淘宝只在可见的官网页面引导操作，结算和提交均由用户点击。"""
+"""淘宝购物车入口与默认手动流程。定时任务复用页面状态和结果识别。"""
 from __future__ import annotations
 
 import time
@@ -29,12 +29,21 @@ def _host(url: str) -> str:
     return ""
 
 
+def _install_script(context: Any, scheduled: str = "null") -> None:
+    source = (resource_dir() / "config/platforms/taobao.js").read_text(encoding="utf-8")
+    context.add_init_script(script=f"{source}({scheduled});")
+
+
 class TaobaoAdapter(BaseAdapter):
     platform_id = "taobao"
     name = "淘宝"
 
     def match(self, url: str) -> bool:
         return _host(url) in self.meta["match"]
+
+    @staticmethod
+    def is_cart(url: str) -> bool:
+        return _host(url) == _CART
 
     def is_logged_in(self, page: Any) -> bool:
         if _host(page.url) not in {*self.meta["match"], "www.taobao.com"}:
@@ -60,7 +69,7 @@ class TaobaoAdapter(BaseAdapter):
         return False
 
     def checkout(self, session: Any, task: SeckillTask) -> OrderResult:
-        if task.headless or not self.match(task.url):
+        if task.taobao_mode != "manual" or task.headless or not self.match(task.url):
             return OrderResult(False, "dom", "请在可见浏览器中使用淘宝购物车或商品的 HTTPS 链接")
         return _CartCheckout(self, session.page).run(task)
 
@@ -175,7 +184,7 @@ class _CartCheckout:
 
         context = self.page.context
         context.expose_binding("secKillAction", self._action)
-        context.add_init_script(path=resource_dir() / "config/platforms/taobao.js")
+        _install_script(context)
         deadline = time.monotonic() + task.timeout_seconds
         target = self.adapter.meta["home"] if _host(task.url) == _CART else task.url
         try:

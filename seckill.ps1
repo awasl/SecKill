@@ -20,7 +20,10 @@ param(
     [string]$Time,
     [int]$Qty = 0,
     [string]$Platform,
-    [switch]$Headless
+    [switch]$Headless,
+    [string]$MaxTotal,
+    [switch]$DryRun,
+    [switch]$AutoSubmit
 )
 
 $ErrorActionPreference = 'Stop'
@@ -71,6 +74,9 @@ switch ($Command) {
         if ($Platform) { $cliArgs += @('--platform', $Platform) }
         if ($Url)      { $cliArgs += @('--url', $Url) }
         if ($Time)     { $cliArgs += @('--time', $Time) }
+        if ($MaxTotal) { $cliArgs += @('--max-total', $MaxTotal) }
+        if ($DryRun)   { $cliArgs += '--dry-run' }
+        if ($AutoSubmit) { $cliArgs += '--auto-submit' }
         if ($Qty -gt 0){ $cliArgs += @('--qty', $Qty) }
         if ($Headless) { $cliArgs += '--headless' }
         & $VenvPython @cliArgs
@@ -136,6 +142,7 @@ switch ($Command) {
         Write-Host "  .\seckill.ps1 run                            启动图形界面"
         Write-Host "  .\seckill.ps1 cli -Url <链接>                无界面模式抢购"
         Write-Host "  .\seckill.ps1 cli -Platform taobao           打开淘宝购物车，人工核对并提交"
+        Write-Host "        [-DryRun 或 -AutoSubmit] -Time '北京时间' -MaxTotal '含运费金额上限'"
         Write-Host "        [-Time '2026-09-10 20:00:00'] [-Qty 1] [-Headless]"
         Write-Host "  .\seckill.ps1 test                           核心逻辑自测（无需浏览器）"
         Write-Host "  .\seckill.ps1 e2e                            端到端测试（需要 Chrome）"

@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<title>SecKill 本机核对</title>
+<style>
+  body { max-width: 42rem; margin: 5vh auto; padding: 1rem; font: 16px/1.6 system-ui; color: #182c41; }
+  label, input { display: block; margin-bottom: 1rem; }
+  input { width: 100%; box-sizing: border-box; font: inherit; padding: .5rem; }
+  button { padding: .6rem 1.2rem; font: inherit; border: 1px solid #6c7f90; background: white;
+           border-radius: .4rem; cursor: pointer; }
+  #confirm { background: #16568c; color: white; }
+  #confirm.auto { background: #ae340f; }
+  button:disabled { opacity: .5; cursor: default; }
+  #summary { white-space: pre-wrap; overflow-wrap: anywhere; border-left: .25rem solid #16568c; padding-left: 1rem; }
+  #hint { color: #934218; }
+</style>
+<h1>SecKill 本机核对</h1>
+<p id="summary"></p>
+<p id="hint" role="status">请先在购物车取消预选，核对规格和数量后逐行勾选，再回到此页。</p>
+<button id="read">读取所选商品</button>
+<section hidden>
+  <p>请按淘宝确认页的显示填写，保留脱敏符号，省略字段名。仅在本次任务中比对。</p>
+  <label>寄送至<input id="address" autocomplete="off" spellcheck="false" required></label>
+  <label>收货人（含页面显示的联系方式）<input id="recipient" autocomplete="off" spellcheck="false" required></label>
+  <button id="confirm"></button>
+</section>
+<button id="cancel">取消任务</button>
+<script>
+  const get = id => document.getElementById(id);
+  let decision = {state: 'select'};
+  get('read').onclick = event => {
+      if (!event.isTrusted || decision.state !== 'select') return;
+      get('read').disabled = true;
+      decision = {state: 'read'};
+  };
+  function review({summary, auto}) {
+      if (decision.state !== 'read') return;
+      get('summary').textContent = summary;
+      get('read').hidden = true;
+      get('hint').textContent = auto ? '授权后到点将自动结算并提交一次真实订单。付款由您自行完成。'
+          : '演练会进入淘宝确认订单页，核对完成即停止。';
+      get('confirm').textContent = auto ? '授权本次定时自动提交一次' : '开始演练，不提交';
+      get('confirm').classList.toggle('auto', auto);
+      document.querySelector('section').hidden = false;
+      decision = {state: 'review'};
+  }
+  get('confirm').onclick = event => {
+      if (!event.isTrusted || decision.state !== 'review' || event.detail > 1) return;
+      const address = get('address').value.trim().replace(/\s+/g, ' ');
+      const recipient = get('recipient').value.trim().replace(/\s+/g, ' ');
+      if (!address || !recipient) {
+          get('hint').textContent = '请完整填写寄送至和收货人。';
+          return;
+      }
+      document.querySelector('section').hidden = true;
+      get('hint').textContent = '正在核对，请保持电脑唤醒并联网。';
+      decision = {state: 'authorized', address, recipient};
+  };
+  get('cancel').onclick = event => {
+      if (!event.isTrusted) return;
+      decision = {state: 'cancel'};
+      get('hint').textContent = '正在取消任务…';
+  };
+</script>
+</html>

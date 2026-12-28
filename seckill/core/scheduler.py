@@ -150,18 +150,36 @@ class SeckillScheduler(threading.Thread):
     # ------------------------------------------------------------------ 细节
 
     def _run_taobao(self, adapter: TaobaoAdapter) -> None:
-        # 登录、选购、提交均需用户在场。不能经过通用的重试、截图和接口通道。
+        # 淘宝任务只走可见浏览器，不进入通用重试、截图和接口通道。
         if self.task.headless or not adapter.match(self.task.url) or self.task.timeout_seconds <= 0:
             raise ValueError("淘宝任务参数无效")
-        if self.task.target_time:
+        scheduled = self.task.taobao_mode != "manual"
+        if scheduled:
+            errors = self.task.validate()
+            if not errors and self.clock.seconds_until(self.task.target_time) <= 0:
+                errors.append("北京时间已过，请重新设置")
+            if not errors and not adapter.is_cart(self.task.url):
+                errors.append("定时任务请直接使用淘宝购物车链接或留空")
+            if errors:
+                self._phase(TaskStatus.FAILED, "定时任务参数有误")
+                self.bus.emit(EventKind.FAILURE, "；".join(errors), "error")
+                return
+        elif self.task.target_time:
             self._phase(TaskStatus.WAITING, "等待打开淘宝")
             if not self._wait_until(self.task.target_time):
                 raise StepInterrupted("用户中止")
         self._phase(TaskStatus.PREPARING, "请在浏览器中完成淘宝购物车操作")
         self._browser = BrowserSession(profile_dir=self.session_mgr.dir, standard=True)
         self._browser.start()
-        result = adapter.checkout(self._browser, self.task)
-        if result.ok:
+        if scheduled:
+            from ..adapters.taobao_scheduled import ScheduledCheckout
+
+            result = ScheduledCheckout(adapter, self._browser.page, self.task, self.clock, self._phase).run()
+        else:
+            result = adapter.checkout(self._browser, self.task)
+        if result.detail.get("rehearsed"):
+            self._phase(TaskStatus.REHEARSED, result.message)
+        elif result.ok:
             self._phase(TaskStatus.SUCCEEDED, "淘宝已确认下单")
             self.bus.emit(EventKind.SUCCESS, result.message, "success")
         else:

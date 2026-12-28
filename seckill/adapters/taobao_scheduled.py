@@ -1,0 +1,301 @@
+"""淘宝定时任务。授权只在内存中生效，任务不恢复、不重试。"""
+from __future__ import annotations
+
+import secrets
+from math import ceil
+from time import monotonic
+from typing import Any, Callable
+
+from playwright.sync_api import Error, TimeoutError
+
+from ..core.clock import Clock
+from ..core.events import EventKind
+from ..core.models import BEIJING, OrderResult, SeckillTask, TaskStatus, parse_limit
+from ..utils.paths import data_dir, resource_dir
+from .base import StepInterrupted
+from .taobao import _CartCheckout, _host, _install_script, _ORDERS, _UNCERTAIN, TaobaoAdapter
+
+_RESOURCES = resource_dir() / "config/platforms"
+_LATE_SECONDS = 2
+
+
+class _Halt(Exception):
+    """只携带可在日志中显示的固定提示。"""
+
+
+class ScheduledCheckout(_CartCheckout):
+    def __init__(self, adapter: TaobaoAdapter, page: Any, task: SeckillTask, clock: Clock,
+                 phase: Callable[[TaskStatus, str], None]) -> None:
+        super().__init__(adapter, page)
+        if task.validate() or task.taobao_mode not in {"dry-run", "auto"} or not adapter.is_cart(task.url):
+            raise ValueError("淘宝定时任务参数无效")
+        self.auto = task.taobao_mode == "auto"
+        self.target = task.target_time.astimezone(BEIJING)
+        self.limit = task.limit_cents
+        self.timeout = task.timeout_seconds
+        self.clock = clock
+        self.set_phase = phase
+        self.key = secrets.token_hex(24)
+        self.panel = None
+        self.accepted = ""
+        self.started = monotonic()
+        self.last_tick = self.started
+        self.initial_remaining = self.clock.seconds_until(self.target)
+        self.deadline = self.started + self.timeout
+
+    def _pause(self, seconds: float) -> None:
+        self.page.wait_for_timeout(seconds * 1000)
+
+    def _tick(self) -> float:
+        self.adapter._check_stop()
+        now = monotonic()
+        gap = now - self.last_tick
+        self.last_tick = now
+        remaining = self.clock.seconds_until(self.target)
+        if abs(self.initial_remaining - remaining - (now - self.started)) > 1:
+            raise _Halt("系统时间发生变化或电脑休眠，定时任务已停止")
+        if self.phase in {"start", "cart"} and remaining <= 0:
+            raise _Halt("已过目标时间，未能提前完成授权")
+        if self.phase in {"waiting", "checkout"} and remaining <= 0 and (
+            gap > _LATE_SECONDS or (not self.accepted and remaining < -_LATE_SECONDS)
+        ):
+            raise _Halt("已错过目标时间，停止执行")
+        if now >= self.deadline:
+            raise _Halt("操作超时或页面结构变化，定时任务已停止")
+        return remaining
+
+    def _decision(self, countdown: int | None = None) -> dict:
+        if self.panel.is_closed() or self.panel.url != "about:blank":
+            raise StepInterrupted("已关闭本机核对页")
+        result = self.panel.evaluate("""seconds => {
+            if (seconds !== null && decision.state === 'authorized')
+                get('hint').textContent = '距离自动结算还有 ' + seconds + ' 秒，可取消本次任务。';
+            return decision;
+        }""", countdown)
+        if result["state"] == "cancel":
+            raise StepInterrupted("已取消定时任务")
+        return result
+
+    def _accepted(self, source: dict, key: str, action: str) -> None:
+        expected = "submit" if self.phase == "result" else self.phase
+        if (key == self.key and source["page"] == self.page and source["frame"] == self.page.main_frame
+                and action == expected):
+            self.accepted = action
+
+    def _state(self) -> str:
+        state = self._status()
+        errors = {
+            "login": "淘宝登录已失效，请重新登录",
+            "empty": "购物车为空",
+            "challenge": "淘宝要求验证或限制访问，请在官网自行处理",
+            "stock": "商品已失效、库存不足或无法配送",
+            "changed": "订单金额已变化",
+            "cashier": "意外跳转至收银台，请到淘宝核对订单",
+        }
+        if state in errors:
+            raise _Halt(errors[state])
+        return state
+
+    def _snapshot(self) -> dict:
+        if not self.adapter.is_cart(self.page.url) and _host(self.page.url) not in _ORDERS:
+            raise _Halt("已离开淘宝购物车或订单确认页")
+        data = self.page.evaluate("key => window.secKillScheduled(key)", self.key)
+        if not data or data.get("error"):
+            raise _Halt(data.get("error") if data else "页面状态异常")
+        return data
+
+    def _cart(self) -> dict:
+        if self._state() != "cart" or not self.adapter.is_logged_in(self.page):
+            raise _Halt("无法确认购物车和登录状态")
+        return self._snapshot()
+
+    def _prepare(self) -> None:
+        self._tick()
+        self.page.goto(self.adapter.meta["home"], wait_until="commit", timeout=min(45, self.timeout) * 1000)
+        while self.phase == "start":
+            self._tick()
+            self._follow_popup()
+            try:
+                state = self._status()
+            except Error:
+                if self.page.is_closed():
+                    raise StepInterrupted("已关闭淘宝窗口")
+                state = "loading"
+            if state == "challenge":
+                raise _Halt("淘宝要求安全验证，请本人处理后重新开始")
+            if state == "cart":
+                if self.adapter.is_logged_in(self.page):
+                    self.phase = "cart"
+                    break
+                self._hint("无法确认登录状态，请本人登录淘宝后打开购物车")
+            else:
+                result = self._advance(state)
+                if result:
+                    raise _Halt(result.message)
+            self._pause(0.5)
+
+        self.panel = self.page.context.new_page()
+        self.panel.set_content((_RESOURCES / "taobao_confirm.html").read_text(encoding="utf-8"))
+        self.page.bring_to_front()
+        self.bus.emit(EventKind.SESSION, "请取消预选，设置数量并逐行勾选，再切换到「SecKill 本机核对」标签页读取商品。")
+
+    def _authorize(self) -> tuple[dict, dict]:
+        while True:
+            self._tick()
+            self._state()
+            if self._decision()["state"] == "read":
+                break
+            self._pause(0.5)
+        cart = self._cart()
+        mode = "定时自动提交一次" if self.auto else "定时演练"
+        lines = [f"{mode} · 北京时间 {self.target:%Y-%m-%d %H:%M:%S}",
+                 f"实付款上限（含运费）￥{self.limit // 100}.{self.limit % 100:02d}"]
+        for item in cart["items"]:
+            lines.append(f"\n{item['title']}\n商品 {item['id']} · SKU {item['sku']}\n"
+                         f"{item['variant']} × {item['quantity']}")
+        self.panel.evaluate("review", {"summary": "\n".join(lines), "auto": self.auto})
+        self._hint("请在本机核对页确认任务明细，填写收货信息并选择是否授权。")
+        while True:
+            self._tick()
+            self._state()
+            decision = self._decision()
+            if decision["state"] == "authorized":
+                if not decision["address"] or not decision["recipient"] or self._cart() != cart:
+                    raise _Halt("收货信息缺失或所选商品已变化")
+                self._tick()
+                return cart, decision
+            self._pause(0.5)
+
+    def _countdown(self) -> None:
+        self.phase = "waiting"
+        self.deadline = self.started + self.initial_remaining + self.timeout
+        self.set_phase(TaskStatus.WAITING, "已授权，等待自动结算。可在本机核对页取消。")
+        while True:
+            remaining = self._tick()
+            if self._decision(max(0, ceil(remaining)))["state"] != "authorized":
+                raise _Halt("授权已失效")
+            if self._state() != "cart":
+                raise _Halt("倒计时期间购物车页面已变化")
+            self.bus.emit(EventKind.COUNTDOWN, seconds=max(0, remaining))
+            if remaining <= 0:
+                break
+            remaining = self._tick()
+            if remaining > 0:
+                self._pause(min(1, remaining))
+        self.set_phase(TaskStatus.FIRING, "正在复核购物车并结算")
+
+    def _reserve(self) -> None:
+        # 同一数据目录、同一目标秒只消费一次，崩溃、超时也保留空标记。
+        try:
+            folder = data_dir() / "taobao-once"
+            folder.mkdir(exist_ok=True)
+            marker = folder / str(int(self.target.timestamp()))
+            marker.touch(exist_ok=False)
+        except FileExistsError:
+            raise _Halt("该时刻已执行过一次，请先查单，勿重复提交") from None
+        except OSError:
+            raise _Halt("无法记录本次任务，已停止以防重复提交") from None
+
+    def _click(self, action: str, snapshot: dict) -> None:
+        self._tick()
+        if self._decision()["state"] != "authorized":
+            raise _Halt("授权已失效")
+        others = [p for p in self.page.context.pages if p != self.page and _host(p.url) in _ORDERS]
+        if others:
+            raise _Halt("存在其他淘宝订单页，无法确定本次结算页面")
+        self.page.bring_to_front()
+        remaining = self._tick()
+        if remaining > 0:
+            raise _Halt("系统时间回退，任务已停止")
+        interval = min(1.5, self.deadline - monotonic())
+        if action == "checkout":
+            interval = min(interval, _LATE_SECONDS + remaining)
+        ttl = int(interval * 1000)
+        if ttl <= 0:
+            raise _Halt("点击前已超时")
+        handle = self.page.evaluate_handle(
+            "args => window.secKillScheduled(...args)", [self.key, snapshot, ttl]
+        ).as_element()
+        if not handle:
+            raise _Halt("点击前页面或订单信息已变化")
+        self._tick()
+        self.phase = action
+        handle.click(timeout=ttl, no_wait_after=True)
+
+    def _review(self, cart: dict, decision: dict) -> dict:
+        while True:
+            self._tick()
+            self._follow_popup()
+            try:
+                state = self._state()
+            except Error:
+                if self.page.is_closed():
+                    raise
+                state = "loading"
+            if state == "review" and self.accepted == "checkout" and _host(self.page.url) in _ORDERS:
+                break
+            self._pause(0.5)
+        order = self._snapshot()
+        if order["items"] != cart["items"]:
+            raise _Halt("订单商品、SKU、规格或数量与授权不一致")
+        if any(order[field] != decision[field] for field in ("address", "recipient")):
+            raise _Halt("订单收货信息与授权不一致")
+        try:
+            total = parse_limit(order["total"])
+        except ValueError:
+            raise _Halt("订单实付款异常") from None
+        if total > self.limit:
+            raise _Halt("含运费实付款超过上限")
+        self._hint("订单初核通过，正在复核规格、收货信息和含运费实付款")
+        self._pause(0.5)
+        self._tick()
+        self._decision()
+        if self._state() != "review" or self._snapshot() != order:
+            raise _Halt("订单信息已变化")
+        return order
+
+    def _receipt(self) -> OrderResult:
+        self.phase = "result"
+        self._hint("已尝试提交一次，请勿重复操作，正在等待淘宝回执")
+        while True:
+            self._tick()
+            try:
+                state = self._status()
+            except Error:
+                if self.page.is_closed():
+                    raise
+                state = "loading"
+            if state == "receipt" and self.accepted == "submit":
+                return self._advance(state)
+            if state in {"cashier", "challenge", "login", "stock", "failed"}:
+                raise _Halt(_UNCERTAIN)
+            self._pause(0.5)
+
+    def run(self) -> OrderResult:
+        context = self.page.context
+        context.expose_binding("secKillAccepted", self._accepted)
+        script = (_RESOURCES / "taobao_scheduled.js").read_text(encoding="utf-8")
+        _install_script(context, f"shared => {script}(shared, '{self.key}')")
+        try:
+            self._prepare()
+            cart, decision = self._authorize()
+            self._countdown()
+            if self._cart() != cart:
+                raise _Halt("到点复核时商品、SKU 或数量已变化")
+            if self.auto:
+                self._reserve()
+            self._click("checkout", cart)
+            order = self._review(cart, decision)
+            if not self.auto:
+                return OrderResult(False, "dom", "演练通过，已核对订单，未提交", {"rehearsed": True})
+            self._click("submit", order)
+            return self._receipt()
+        except (StepInterrupted, _Halt, Error) as exc:
+            if self.phase in {"submit", "result"}:
+                return OrderResult(False, "dom", _UNCERTAIN)
+            if isinstance(exc, StepInterrupted):
+                raise
+            if isinstance(exc, _Halt):
+                return OrderResult(False, "dom", str(exc))
+            message = "淘宝页面或按钮操作超时" if isinstance(exc, TimeoutError) else "窗口关闭或页面发生变化"
+            return OrderResult(False, "dom", message + "，定时任务已停止")

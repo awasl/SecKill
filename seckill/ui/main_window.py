@@ -40,7 +40,7 @@ from ..adapters.base import BaseAdapter
 from ..adapters.registry import detect
 from ..core.clock import Clock
 from ..core.events import Event, EventBus, EventKind
-from ..core.models import SeckillTask, TaskStatus
+from ..core.models import BEIJING, SeckillTask, TaskStatus, parse_limit
 from ..core.scheduler import SeckillScheduler
 from ..core.session import SessionManager
 from ..utils.logger import current_log_file, get_logger
@@ -162,6 +162,17 @@ class MainWindow(QMainWindow):
         # --- 时间 ---
         time_box = QGroupBox("3. 抢购时机")
         time_layout = QVBoxLayout(time_box)
+        self.cart_mode = QComboBox()
+        self.cart_mode.addItem("手动结算和提交", "manual")
+        self.cart_mode.addItem("定时演练 · 仅核对订单（北京时间）", "dry-run")
+        self.cart_mode.addItem("定时自动提交一次（北京时间）", "auto")
+        self.cart_mode.hide()
+        self.cart_mode.currentIndexChanged.connect(self._cart_mode_changed)
+        time_layout.addWidget(self.cart_mode)
+        self.max_total = QLineEdit()
+        self.max_total.setPlaceholderText("实付款上限（人民币元，含运费）")
+        self.max_total.hide()
+        time_layout.addWidget(self.max_total)
         self.schedule_check = QCheckBox("定时抢购（不选则立即开始）")
         self.schedule_check.toggled.connect(self._on_schedule_toggled)
         time_layout.addWidget(self.schedule_check)
@@ -189,7 +200,8 @@ class MainWindow(QMainWindow):
         self.headless_check = QCheckBox("无头模式（不推荐，风控更严）")
         adv.addWidget(QLabel("最大尝试次数"), 0, 0)
         adv.addWidget(self.attempts_spin, 0, 1)
-        adv.addWidget(QLabel("开抢后时限"), 1, 0)
+        self.timeout_label = QLabel("开抢后时限")
+        adv.addWidget(self.timeout_label, 1, 0)
         adv.addWidget(self.timeout_spin, 1, 1)
         adv.addWidget(self.prefer_api, 2, 0, 1, 2)
         adv.addWidget(self.headless_check, 3, 0, 1, 2)
@@ -273,11 +285,34 @@ class MainWindow(QMainWindow):
         cart = pid == "taobao"
         for widget in (self.qty_spin, self.attempts_spin, self.prefer_api, self.headless_check):
             widget.setEnabled(not cart)
-        self.start_btn.setText("打开淘宝购物车流程" if cart else "开始抢单")
+        self.cart_mode.setVisible(cart)
+        if not cart:
+            self.cart_mode.setCurrentIndex(0)
         self.schedule_check.setText("定时打开淘宝" if cart else "定时抢购（不选则立即开始）")
-        if cart:
-            self.sku_label.setText("在淘宝逐项选择规格和数量，核对金额后手动提交")
+        self._cart_mode_changed()
         self._refresh_session_label()
+
+    def _cart_mode_changed(self) -> None:
+        cart = self._platform == "taobao"
+        scheduled = cart and self.cart_mode.currentData() != "manual"
+        was_scheduled = not self.max_total.isHidden()
+        if scheduled != was_scheduled:
+            current = self.datetime_edit.dateTime().toPython()
+            if scheduled:
+                current = current.astimezone(BEIJING)
+            else:
+                current = current.replace(tzinfo=BEIJING).astimezone()
+            self.datetime_edit.setDateTime(QDateTime(current.replace(tzinfo=None)))
+        self.max_total.setVisible(scheduled)
+        self.schedule_check.setVisible(not scheduled)
+        self.datetime_edit.setEnabled(scheduled or self.schedule_check.isChecked())
+        self.timeout_label.setText("每阶段时限" if scheduled else "开抢后时限")
+        if scheduled:
+            self.start_btn.setText("提前选品并核对任务")
+            self.sku_label.setText("请留空进入购物车，核对后才开始倒计时")
+        else:
+            self.start_btn.setText("打开淘宝购物车流程" if cart else "开始抢单")
+            self.sku_label.setText("在淘宝逐项选择规格和数量，核对金额后手动提交" if cart else "—")
 
     def _auto_detect(self, text: str) -> None:
         pid = detect(self.adapters, text)
@@ -328,7 +363,19 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "缺少信息", "请选择或粘贴一个平台链接")
             return None
         target: datetime | None = None
-        if self.schedule_check.isChecked():
+        mode = self.cart_mode.currentData()
+        limit = None
+        if mode != "manual":
+            try:
+                limit = parse_limit(self.max_total.text())
+            except ValueError as exc:
+                QMessageBox.warning(self, "参数有误", str(exc))
+                return None
+            target = self.datetime_edit.dateTime().toPython().replace(tzinfo=BEIJING, microsecond=0)
+            if self.clock.seconds_until(target) <= 0:
+                QMessageBox.warning(self, "时间已过", "请设置将来的北京时间")
+                return None
+        elif self.schedule_check.isChecked():
             naive = self.datetime_edit.dateTime().toPython()
             target = naive.astimezone()  # 附本地时区，变成 aware datetime
         cart = self._platform == "taobao"
@@ -337,6 +384,9 @@ class MainWindow(QMainWindow):
             url = self.adapters["taobao"].meta["home"]
         if cart != (detect(self.adapters, url) == "taobao"):
             QMessageBox.warning(self, "参数有误", "请选择对应平台，淘宝请用 HTTPS 链接或留空进入购物车")
+            return None
+        if mode != "manual" and not self.adapters["taobao"].is_cart(url):
+            QMessageBox.warning(self, "参数有误", "定时任务请直接使用淘宝购物车链接或留空")
             return None
         task = SeckillTask(
             platform=self._platform,
@@ -347,6 +397,8 @@ class MainWindow(QMainWindow):
             timeout_seconds=self.timeout_spin.value(),
             prefer_api=not cart and self.prefer_api.isChecked(),
             headless=not cart and self.headless_check.isChecked(),
+            taobao_mode=mode,
+            limit_cents=limit,
         )
         errors = task.validate()
         if errors:
@@ -369,6 +421,8 @@ class MainWindow(QMainWindow):
             clock=self.clock,
         )
         self.scheduler.start()
+        if task.taobao_mode != "manual":
+            self._enable_cart_inputs(False)
         self.start_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
         self._append_log("任务已启动", "info")
@@ -381,7 +435,15 @@ class MainWindow(QMainWindow):
         else:
             self._reset_buttons()
 
+    def _enable_cart_inputs(self, enabled: bool) -> None:
+        for control in (self.cart_mode, self.max_total, self.datetime_edit,
+                        self.timeout_spin, self.url_edit, *self.platform_buttons.values()):
+            control.setEnabled(enabled)
+
     def _reset_buttons(self) -> None:
+        if self.scheduler and self.scheduler.task.taobao_mode != "manual":
+            self._enable_cart_inputs(True)
+            self.cart_mode.setCurrentIndex(0)
         self.start_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
         self.stop_btn.setText("停止")
@@ -395,8 +457,10 @@ class MainWindow(QMainWindow):
         elif event.kind == EventKind.PHASE:
             self.phase_label.setText(event.message)
             status = event.data.get("status")
-            if status in (TaskStatus.SUCCEEDED.value, TaskStatus.FAILED.value, TaskStatus.CANCELLED.value):
+            if status in (TaskStatus.SUCCEEDED.value, TaskStatus.FAILED.value,
+                          TaskStatus.CANCELLED.value, TaskStatus.REHEARSED.value):
                 self._reset_buttons()
+                self._last_remain = None
                 self.countdown_label.setText("—")
             self._append_log(f"== {event.message} ==", "info")
         elif event.kind == EventKind.COUNTDOWN:
