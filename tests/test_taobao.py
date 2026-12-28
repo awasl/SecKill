@@ -472,6 +472,8 @@ class ScheduledCartTest(CartFixture):
     def test_preselected_is_refused(self):
         self.routes[CART] = self.routes[CART].replace('id="second"', 'id="second" checked')
         self.assertEqual(self.drive(("标签页读取商品", lambda p: p.click("#read"))), TaskStatus.FAILED)
+        self.assertIn("未识别到本次逐行勾选", self.messages())
+        self.assertNotIn("设置数量", self.messages())
         self.assertFalse(self.actions)
 
     def assert_retryable(self, panel, reason):
@@ -537,6 +539,163 @@ class ScheduledCartTest(CartFixture):
 
         status = self.drive(("标签页读取商品", self.select), ("确认任务明细", verify))
         self.assertEqual(status, TaskStatus.CANCELLED)
+        self.assertFalse(self.actions)
+
+    def assert_quantity_review(self, markup, quantity, choose=None):
+        self.routes[CART] = self.routes[CART].replace('<input type="number" value="1">', markup)
+
+        def verify(panel):
+            self.assertIn(f"商品 18 · SKU 22\n规格 B × {quantity}", panel.inner_text("#summary"))
+            panel.click("#cancel")
+
+        status = self.drive(("标签页读取商品", choose or self.select), ("确认任务明细", verify))
+        self.assertEqual(status, TaskStatus.CANCELLED)
+        self.assertFalse(self.actions)
+        self.assertFalse(list(self.home.iterdir()))
+
+    def test_fixed_one_disabled_and_promotion_rerender(self):
+        def choose(panel):
+            self.page.check("#second")
+            self.page.evaluate("""() => {
+                const box = document.querySelector('#second');
+                box.parentElement.append('优惠已生效');
+                box.replaceWith(box.cloneNode(true));
+            }""")
+            panel.click("#read")
+
+        self.assert_quantity_review("""
+            <div class="quantity"><button disabled>−</button>
+              <input disabled value="1" max="1"><button disabled>+</button>
+              <span class="quantityLimit">限购1件</span></div>
+        """, 1, choose)
+
+    def test_fixed_one_readonly_without_edit(self):
+        self.assert_quantity_review('<input type="number" readonly value="1" max="1">限购一件', 1)
+
+    def test_fixed_one_static_stepper(self):
+        self.assert_quantity_review(
+            '<div class="quantity"><button disabled>−</button><span>1</span><button disabled>+</button></div>', 1
+        )
+
+    def test_fixed_one_labeled_text(self):
+        self.assert_quantity_review('<span>购买数量：1 件</span><span>限购1件</span>', 1)
+
+    def test_fixed_one_checked_via_associated_label(self):
+        self.routes[CART] = self.routes[CART].replace('id="second">', '''id="second">
+            <label for="second" onclick="event.preventDefault(); this.control.checked = true; update()">
+              <span>选择此行</span>
+            </label>''')
+
+        def choose(panel):
+            self.page.click("label[for=second] span")
+            panel.click("#read")
+
+        self.assert_quantity_review('<span class="quantity">1</span>限购1件', 1, choose)
+
+    def test_ordinary_quantity_before_check_and_row_text_change(self):
+        def choose(panel):
+            self.page.locator("input[type=number]").last.fill("3")
+            self.page.check("#second")
+            self.page.evaluate("document.querySelector('#second').parentElement.append('已享包邮')")
+            panel.click("#read")
+
+        self.assert_quantity_review('<input type="number" value="1" max="5">限购5件', 3, choose)
+
+    def test_quantity_two_skus_fixed_and_editable(self):
+        self.routes[CART] = self.routes[CART].replace(
+            '<input type="number" value="1">', '<span>数量：1 件</span><span>限购1件</span>', 1
+        )
+
+        def choose(panel):
+            self.page.locator("input[type=number]").fill("2")
+            self.page.check("#first")
+            self.select(panel)
+
+        def verify(panel):
+            summary = panel.inner_text("#summary")
+            self.assertIn("SKU 21\n规格 A × 1", summary)
+            self.assertIn("SKU 22\n规格 B × 2", summary)
+            panel.click("#cancel")
+
+        status = self.drive(("标签页读取商品", choose), ("确认任务明细", verify))
+        self.assertEqual(status, TaskStatus.CANCELLED)
+        self.assertFalse(self.actions)
+
+    def test_quantity_limit_without_actual_value(self):
+        self.routes[CART] = self.routes[CART].replace(
+            '<input type="number" value="1">', '<span>限购<span class="quantity-limit">1</span>件</span>'
+        )
+        with patch("seckill.adapters.taobao_scheduled.logger.warning") as warning:
+            self.assert_field_error("数量 缺失")
+        warning.assert_called_once()
+        reason = warning.call_args.args[1]
+        self.assertIn("限购提示仅表示上限", reason)
+        self.assertNotIn("模拟商品", reason)
+        self.assertNotIn("SKU 22", reason)
+        self.assertNotIn("规格 B", reason)
+
+    def test_quantity_max_is_not_a_value(self):
+        self.routes[CART] = self.routes[CART].replace(
+            '<input type="number" value="1">', '<input type="number" disabled max="1">'
+        )
+        self.assert_field_error("数量 无效")
+
+    def test_quantity_nested_limit_is_not_a_value(self):
+        self.routes[CART] = self.routes[CART].replace(
+            '<input type="number" value="1">', '<div><span>限购</span> <span class="quantity">1</span>件</div>'
+        )
+        self.assert_field_error("数量 无效")
+
+    def test_quantity_readonly_over_max_rejected(self):
+        self.routes[CART] = self.routes[CART].replace(
+            '<input type="number" value="1">', '<input type="number" readonly value="2" max="1">'
+        )
+        self.assert_field_error("数量 无效")
+
+    def test_quantity_static_and_input_disagree(self):
+        self.routes[CART] = self.routes[CART].replace(
+            '<input type="number" value="1">', '<input type="number" value="1"><span>数量：2</span>'
+        )
+        self.assert_field_error("数量 冲突")
+
+    def test_quantity_changed_before_read_requires_reselection(self):
+        def choose(panel):
+            self.page.check("#second")
+            self.page.locator("input[type=number]").last.fill("2")
+            panel.click("#read")
+
+        def retry(panel):
+            self.assert_retryable(panel, "实际购买数量已变化")
+            self.page.uncheck("#second")
+            self.select(panel)
+
+        def verify(panel):
+            self.assertIn("SKU 22\n规格 B × 2", panel.inner_text("#summary"))
+            panel.click("#cancel")
+
+        status = self.drive(("标签页读取商品", choose), ("读取失败", retry), ("确认任务明细", verify))
+        self.assertEqual(status, TaskStatus.CANCELLED)
+        self.assertFalse(self.actions)
+
+    def test_sku_changed_before_read_is_not_a_quantity_error(self):
+        def choose(panel):
+            self.page.check("#second")
+            self.page.locator("main a").last.evaluate("a => a.href = a.href.replace('skuId=22','skuId=23')")
+            panel.click("#read")
+
+        def stop(panel):
+            self.assert_retryable(panel, "商品、SKU、标题或规格已变化")
+            self.assertNotIn("数量", panel.inner_text("#hint"))
+            panel.click("#cancel")
+
+        self.assertEqual(self.drive(("标签页读取商品", choose), ("读取失败", stop)), TaskStatus.CANCELLED)
+        self.assertFalse(self.actions)
+
+    def test_replaced_checkbox_after_authorization_is_rejected(self):
+        def replace(panel):
+            self.page.locator("#second").evaluate("box => box.replaceWith(box.cloneNode(true))")
+
+        self.assertEqual(self.scheduled(("已授权", replace)), TaskStatus.FAILED)
         self.assertFalse(self.actions)
 
     def test_late_sku_requires_reselection_before_review(self):
