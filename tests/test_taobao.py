@@ -470,7 +470,6 @@ class ScheduledCartTest(CartFixture):
             panel.click("#read")
 
         def skip(panel):
-            panel.click("#confirm")
             panel.evaluate("get('confirm').click()")
 
         status = self.drive(("标签页读取商品", choose), ("确认任务明细", skip))
@@ -1397,6 +1396,88 @@ class ScheduledCartTest(CartFixture):
         status = self.scheduled(("正在复核购物车", unlock_at_target))
         self.assertEqual(status, TaskStatus.FAILED, self.messages())
         self.assertIn("超过上限", self.messages())
+        self.assertEqual(self.actions, self.checkout)
+
+    def authorize_default_address(self, panel):
+        self.assertEqual(panel.input_value("#address"), "")
+        self.assertEqual(panel.input_value("#recipient"), "")
+        self.assertIn("默认使用淘宝账号", panel.inner_text("section"))
+        panel.click("#confirm")
+
+    def test_default_address_dry_run_blank_fields(self):
+        self.task.taobao_mode = "dry-run"
+        self.routes[ORDER] = self.routes[ORDER].replace(
+            "<p>寄送至：测试街 1 号</p><p>收货人：甲 1****2</p>",
+            "<section class='addr'><h2>确认收货地址</h2><p>默认地址 某市某路 8 号</p>"
+            "<p>张某 138****1234</p><button type='button'>使用新地址</button></section>",
+        )
+        status = self.drive(
+            ("标签页读取商品", self.select),
+            ("确认任务明细", self.authorize_default_address),
+        )
+        self.assertEqual(status, TaskStatus.REHEARSED, self.messages())
+        self.assertEqual(self.actions, self.checkout)
+        self.assertFalse(list(self.home.iterdir()))
+
+    def test_default_address_auto_submit_blank_fields(self):
+        status = self.drive(
+            ("标签页读取商品", self.select),
+            ("确认任务明细", self.authorize_default_address),
+        )
+        self.assertEqual(status, TaskStatus.SUCCEEDED, self.messages())
+        self.page.click("#submitOrder")
+        self.assertEqual(self.actions, self.submitted)
+        marker, = (self.home / "taobao-once").iterdir()
+        self.assertEqual(marker.read_bytes(), b"")
+
+    def test_default_address_missing_address_blocked(self):
+        cases = [
+            ("请先添加收货地址", "<p>请先添加收货地址</p>"),
+            ("暂无收货地址", "<p>暂无收货地址</p>"),
+            ("完全缺失收货信息", ""),
+        ]
+        for name, replacement in cases:
+            with self.subTest(case=name):
+                self.setUp()
+                self.routes[ORDER] = self.routes[ORDER].replace(
+                    "<p>寄送至：测试街 1 号</p><p>收货人：甲 1****2</p>",
+                    replacement,
+                )
+                status = self.drive(
+                    ("标签页读取商品", self.select),
+                    ("确认任务明细", self.authorize_default_address),
+                )
+                self.assertEqual(status, TaskStatus.FAILED, self.messages())
+                self.assertIn("缺少收货地址", self.messages())
+                self.assertEqual(self.actions, self.checkout)
+
+    def test_default_address_over_limit_still_blocked(self):
+        self.routes[ORDER] = self.routes[ORDER].replace("￥19.90", "￥19.91")
+        status = self.drive(
+            ("标签页读取商品", self.select),
+            ("确认任务明细", self.authorize_default_address),
+        )
+        self.assertEqual(status, TaskStatus.FAILED, self.messages())
+        self.assertIn("超过上限", self.messages())
+        self.assertEqual(self.actions, self.checkout)
+
+    def test_optional_partial_address_only_checked(self):
+        def fill_address_only(panel):
+            panel.fill("#address", "测试街 1 号")
+            self.assertEqual(panel.input_value("#recipient"), "")
+            panel.click("#confirm")
+
+        self.task.taobao_mode = "dry-run"
+        status = self.drive(("标签页读取商品", self.select), ("确认任务明细", fill_address_only))
+        self.assertEqual(status, TaskStatus.REHEARSED, self.messages())
+        self.assertEqual(self.actions, self.checkout)
+
+        self.setUp()
+        self.task.taobao_mode = "dry-run"
+        self.routes[ORDER] = self.routes[ORDER].replace("测试街 1 号", "测试街 9 号")
+        status = self.drive(("标签页读取商品", self.select), ("确认任务明细", fill_address_only))
+        self.assertEqual(status, TaskStatus.FAILED, self.messages())
+        self.assertIn("收货信息与授权不一致", self.messages())
         self.assertEqual(self.actions, self.checkout)
 
 
