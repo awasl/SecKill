@@ -25,11 +25,12 @@
     };
     const visible = el => {
         if (!el || !el.isConnected) return false;
+        const win = el.ownerDocument?.defaultView || window;
         const rects = [...el.getClientRects()];
         if (!rects.some(r => r.width > 0 && r.height > 0)) return false;
         if (closestDeep(el, '[hidden], [aria-hidden="true"]')) return false;
         for (let node = el; node && node.nodeType === 1; node = parentDeep(node)) {
-            const style = getComputedStyle(node);
+            const style = win.getComputedStyle(node);
             if (style.display === 'none' || style.visibility !== 'visible' || Number(style.opacity) === 0)
                 return false;
             if (style.overflow === 'hidden' || style.overflowX === 'hidden' ||
@@ -38,16 +39,22 @@
                 if (box.width === 0 || box.height === 0) return false;
             }
         }
+        const frame = win.frameElement;
+        if (frame && !visible(frame)) return false;
         return true;
     };
     const compact = text => String(text || '').replace(/\s/g, '');
-    const buttonText = el => (el?.innerText || el?.value || '').trim();
+    const buttonText = el => (el?.innerText || el?.value || el?.getAttribute?.('aria-label') || '').trim();
     const checkout = /^(?:去|立即|领券|去领券|用券|合并)?结算(?:[（(]\d+[）)])?$/;
     const checkoutSub = /^(?:[（(]\d+[）)]|\d+件|(?:共|立|已|预计|约)?(?:减|省|优惠)[¥￥]?\d+(?:\.\d{1,2})?元?|含优惠|领券立减.*)$/;
     const presaleLabel = /^(?:未开售|待开售|即将开售|即将开抢|暂不可结算|开售提醒|即将开始|(?:\d+天)?\d{1,2}[:：]\d{2}(?:[:：]\d{2})?后?开(?:售|抢)|距开(?:售|抢).*)$/;
     const presaleHint = /未开售|待开售|即将开售|即将开抢|即将开始|距开售|距开抢|后开售|后开抢|尚未开售|暂未开售|暂不可结算|开售提醒|\d{1,2}[:：]\d{2}\s*开(?:售|抢)/;
-    const submit = /^(?:提交订单|确认提交订单|确认提交)$/;
-    const strictSubmit = /^(?:确认)?提交订单$/;
+    const submit = /^(?:提交订单|确认提交订单|确认提交|立即下单|确认下单|提交并付款|提交订单并付款|确认并付款)$/;
+    const primarySubmitLabel = /^(?:确认)?(?:提交订单|立即下单|确认下单|提交并付款|提交订单并付款|确认并付款)(?:[（(]\d+[）)])?$/;
+    const paySubmitLabel = /^(?:立即付款|去付款)(?:[（(]\d+[）)])?$/;
+    const submitSub = /^(?:[（(]\d+[）)]|\d+件|共\d+件|(?:实付|共|含运费)?[¥￥]\d[\d,]*(?:\.\d{1,2})?)$/;
+    const cashierPageText = /支付宝收银台|收银台|扫码支付|扫一扫付款|支付密码|输入密码|确认支付密码|刷脸支付|请使用支付宝|微信支付/;
+    const orderConfirmHosts = ['buy.taobao.com', 'buy.tmall.com'];
     const receipt = /^(?:订单提交成功|下单成功|订单创建成功)[！!。]?(?:订单(?:编号|号)[：:]?\d{8,})?$/;
     const orderNumber = /订单(?:编号|号)[：:]?\d{8,}/;
     const total = /(?:(?:实付款?|应付(?:金额|款)?|实付金额|需付款|支付金额)(?:[（(][^）)\n]{1,12}[）)])?[：:]?[¥￥]?|合计(?:[（(][^）)\n]{1,12}[）)])?[：:]?[¥￥])\d[\d,]*(?:\.\d+)?/g;
@@ -63,15 +70,17 @@
     };
     function disabledReason(el) {
         if (!el) return 'not-found';
+        const win = el.ownerDocument?.defaultView || window;
         if (el.matches?.(':disabled') || closestDeep(el, 'fieldset:disabled, button:disabled, input:disabled'))
             return 'native-disabled';
         if (closestDeep(el, '[aria-disabled="true"]')) return 'aria-disabled';
         if (el.hasAttribute?.('disabled') && el.getAttribute('disabled') !== 'false') return 'disabled-attr';
         for (let node = el, depth = 0; node && node.nodeType === 1 && depth < 3; node = parentDeep(node), depth++) {
-            if (depth > 0 && (node === document.body || node === document.documentElement || isContainerGuard(node))) break;
+            const doc = node.ownerDocument || document;
+            if (depth > 0 && (node === doc.body || node === doc.documentElement || isContainerGuard(node))) break;
             if (hasDisabledClass(node)) return 'disabled-class';
         }
-        const style = getComputedStyle(el);
+        const style = win.getComputedStyle(el);
         if (style.pointerEvents === 'none') return 'pointer-events';
         if (style.cursor === 'not-allowed') return 'not-allowed';
         return '';
@@ -91,12 +100,40 @@
         if (isSemanticButton(el)) return 'semantic';
         if (isButtonClass(el)) return 'class';
         if (el.matches?.('div, span')) {
-            const cursor = getComputedStyle(el).cursor;
+            const win = el.ownerDocument?.defaultView || window;
+            const cursor = win.getComputedStyle(el).cursor;
             if (cursor === 'pointer' || cursor === 'not-allowed' || el.tabIndex >= 0 ||
                 typeof el.onclick === 'function' || el.hasAttribute('onclick'))
                 return 'clickable';
         }
         return '';
+    }
+    function classifySubmitLabel(el) {
+        const raw = buttonText(el);
+        if (!raw) return '';
+        const whole = compact(raw);
+        if (primarySubmitLabel.test(whole)) return 'primary';
+        if (paySubmitLabel.test(whole)) return 'pay-submit';
+        const lines = raw.split('\n').map(compact).filter(Boolean);
+        const parts = lines.length >= 2 ? lines
+            : [...(el.children || [])].filter(visible).map(child => compact(buttonText(child))).filter(Boolean);
+        if (parts.length >= 2 && parts.length <= 3 && parts.slice(1).every(part => submitSub.test(part))) {
+            if (primarySubmitLabel.test(parts[0])) return 'primary';
+            if (paySubmitLabel.test(parts[0])) return 'pay-submit';
+        }
+        return '';
+    }
+    function isCashierContext(el, kind, pageText) {
+        if (['cashier.alipay.com', 'excashier.alipay.com', 'pay.taobao.com'].includes(location.host)) return true;
+        const modal = closestDeep(el, '[role="dialog"], [class*="modal" i], [class*="dialog" i], [class*="cashier" i]');
+        if (modal && cashierPageText.test(compact(modal.innerText || ''))) return true;
+        const frameDoc = el.ownerDocument;
+        if (frameDoc && frameDoc !== document && cashierPageText.test(compact(frameDoc.body?.innerText || '')))
+            return true;
+        if (kind === 'pay-submit') {
+            if (!orderConfirmHosts.includes(location.host) || cashierPageText.test(pageText)) return true;
+        }
+        return false;
     }
     function classifyCheckoutLabel(el) {
         const raw = buttonText(el);
@@ -113,17 +150,35 @@
         if (presaleLabel.test(whole)) return 'presale';
         return '';
     }
-    function allVisible(root) {
-        const out = [];
+    function scanVisible(root, includeFrames = false) {
+        const nodes = [];
+        let iframes = 0;
+        let shadows = 0;
         const stack = [root];
         while (stack.length) {
             const scope = stack.pop();
             for (const el of scope.querySelectorAll('*')) {
-                if (el.shadowRoot) stack.push(el.shadowRoot);
-                if (visible(el)) out.push(el);
+                if (el.shadowRoot) {
+                    shadows++;
+                    stack.push(el.shadowRoot);
+                }
+                if (includeFrames && el.tagName === 'IFRAME' && visible(el)) {
+                    try {
+                        if (el.contentDocument) {
+                            iframes++;
+                            stack.push(el.contentDocument);
+                        }
+                    } catch (_) {
+                        // 跨域 iframe 跳过
+                    }
+                }
+                if (visible(el)) nodes.push(el);
             }
         }
-        return out;
+        return {nodes, iframes, shadows};
+    }
+    function allVisible(root) {
+        return scanVisible(root, false).nodes;
     }
     function collapseNested(entries) {
         const visited = new Set();
@@ -198,31 +253,46 @@
         return {state: 'ready', source: cand.source, count: 1, reason: 'none', button: cand.el};
     }
     function locateSubmitButton() {
-        const raw = [];
-        for (const el of allVisible(document)) {
+        const pageText = compact(document.body?.innerText || '');
+        const {nodes, iframes, shadows} = scanVisible(document, true);
+        const primary = [];
+        const paySubmit = [];
+        let cashierBlocked = false;
+        for (const el of nodes) {
             if (isContainerGuard(el)) continue;
-            if (!strictSubmit.test(compact(buttonText(el)))) continue;
+            const kind = classifySubmitLabel(el);
+            if (!kind) continue;
             const source = buttonSource(el, false);
             if (!source) continue;
-            raw.push({el, source, kind: 'submit'});
+            if (isCashierContext(el, kind, pageText)) {
+                cashierBlocked = true;
+                continue;
+            }
+            if (kind === 'primary') primary.push({el, source, kind});
+            else paySubmit.push({el, source, kind});
         }
-        const candidates = collapseNested(raw);
+        const primaryCollapsed = collapseNested(primary);
+        const payCollapsed = collapseNested(paySubmit);
+        const candidates = primaryCollapsed.length ? primaryCollapsed : payCollapsed;
+        const meta = {iframes, shadows, cashierBlocked};
         if (!candidates.length)
-            return {state: 'missing', source: 'none', count: 0, reason: 'not-found', button: null};
+            return {state: 'missing', source: 'none', count: 0,
+                    reason: cashierBlocked ? 'cashier-blocked' : 'not-found', button: null, ...meta};
         if (candidates.length > 1)
             return {state: 'ambiguous', source: summarizeSource(candidates), count: candidates.length,
-                    reason: 'multiple', button: null};
+                    reason: 'multiple', button: null, ...meta};
         const [cand] = candidates;
         const reason = disabledReason(cand.el);
         if (reason)
-            return {state: 'disabled', source: cand.source, count: 1, reason, button: cand.el};
-        return {state: 'ready', source: cand.source, count: 1, reason: 'none', button: cand.el};
+            return {state: 'disabled', source: cand.source, count: 1, reason, button: cand.el, ...meta};
+        return {state: 'ready', source: cand.source, count: 1, reason: 'none', button: cand.el, ...meta};
     }
     function resolveActionButton(target, cartPage) {
         const itemRows = cartPage ? controls(document).map(rowFor).filter(Boolean) : [];
         const inItemRow = el => itemRows.some(row => containsDeep(row, el));
         for (let node = target; node && node.nodeType === 1; node = parentDeep(node)) {
-            if (node === document.body || isContainerGuard(node)) break;
+            const doc = node.ownerDocument || document;
+            if (node === doc.body || isContainerGuard(node)) break;
             if (cartPage) {
                 if (inItemRow(node)) break;
                 const kind = classifyCheckoutLabel(node);
@@ -230,7 +300,7 @@
                 if (src && !(kind === 'presale' && src === 'clickable')) {
                     let best = node;
                     let bestRank = sourceRank[src];
-                    for (let up = parentDeep(node); up && up.nodeType === 1 && up !== document.body && !isContainerGuard(up); up = parentDeep(up)) {
+                    for (let up = parentDeep(node); up && up.nodeType === 1 && up !== doc.body && !isContainerGuard(up); up = parentDeep(up)) {
                         if (inItemRow(up)) break;
                         const upKind = classifyCheckoutLabel(up);
                         const upSrc = upKind ? buttonSource(up, true) : '';
@@ -245,12 +315,14 @@
                 }
             } else {
                 const text = compact(buttonText(node));
-                if ((submit.test(text) || node.id === 'submitOrder') && buttonSource(node, false)) {
+                const isSubmit = Boolean(classifySubmitLabel(node)) || submit.test(text) || node.id === 'submitOrder';
+                if (isSubmit && buttonSource(node, false)) {
                     let best = node;
                     let bestRank = sourceRank[buttonSource(node, false)];
-                    for (let up = parentDeep(node); up && up.nodeType === 1 && up !== document.body && !isContainerGuard(up); up = parentDeep(up)) {
+                    for (let up = parentDeep(node); up && up.nodeType === 1 && up !== doc.body && !isContainerGuard(up); up = parentDeep(up)) {
                         const upText = compact(buttonText(up));
-                        const upSrc = (submit.test(upText) || up.id === 'submitOrder') ? buttonSource(up, false) : '';
+                        const upSubmit = Boolean(classifySubmitLabel(up)) || submit.test(upText) || up.id === 'submitOrder';
+                        const upSrc = upSubmit ? buttonSource(up, false) : '';
                         if (!upSrc) continue;
                         const rank = sourceRank[upSrc];
                         if (rank > bestRank || (bestRank === 1 && rank === 1)) {
@@ -369,19 +441,32 @@
         const header = /确认订单|核对订单|收货地址|订单信息|订单明细|付款明细/.test(text);
         const item = /商品信息|商品明细|商品清单|宝贝|数量|规格|小计|共\d+件/.test(text) ||
             [...document.querySelectorAll('a[href*="item.taobao.com"], a[href*="detail.tmall.com"]')].some(visible);
-        const submitCue = /提交订单|确认提交/.test(text);
-        return {amount, header, item, submitCue};
+        const foundSubmit = locateSubmitButton();
+        const submitCue = foundSubmit.state !== 'missing' || /提交订单|确认提交/.test(text);
+        return {amount, header, item, submitCue, foundSubmit};
     }
 
     window.secKillReviewDiagnostic = () => {
-        if (!document.body) return ['body'];
+        if (!document.body) return {missing: ['body'], submit: null};
         const checks = reviewChecks(compact(document.body.innerText));
         const missing = [];
         if (!checks.amount) missing.push('amount');
         if (!checks.header) missing.push('header');
         if (!checks.item) missing.push('item');
         if (!checks.submitCue) missing.push('submit');
-        return missing;
+        const found = checks.foundSubmit;
+        return {
+            missing,
+            submit: {
+                state: found.state,
+                source: found.source,
+                count: found.count,
+                reason: found.reason,
+                iframes: found.iframes,
+                shadows: found.shadows,
+                cashierBlocked: Boolean(found.cashierBlocked),
+            },
+        };
     };
 
     window.secKillStatus = current => {
@@ -421,13 +506,15 @@
             if (classifyCheckoutLabel(button) !== 'checkout' || checkedOut || phase !== 'cart' || status() !== 'cart')
                 error = 'invalid';
             else error = selectionError();
-        } else if (submit.test(label) || button.id === 'submitOrder') {
+        } else if (classifySubmitLabel(button) || submit.test(label) || button.id === 'submitOrder') {
             action = 'submit';
             const state = status();
+            const submitKind = classifySubmitLabel(button);
+            const blockedCashier = submitKind ? isCashierContext(button, submitKind, compact(document.body?.innerText || '')) : false;
             if (state === 'changed') {
                 reviewedAmount = '';
                 error = 'changed';
-            } else if (submitted || !submit.test(label) || phase !== 'review' || state !== 'review') {
+            } else if (submitted || blockedCashier || !(submitKind || submit.test(label)) || phase !== 'review' || state !== 'review') {
                 error = 'invalid';
             }
         } else {

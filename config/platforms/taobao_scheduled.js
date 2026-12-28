@@ -159,20 +159,33 @@
     }
 
     // 限定到最小的完整商品行，同一行的图片和标题可能各有一个链接。
+    function hasQuantityCue(row) {
+        if (shown(row, quantities).length) return true;
+        return shown(row, 'span, div, p, label, output, td').some(el =>
+            !el.querySelector('input, button, a') && quantityLabel.test(el.innerText.trim()));
+    }
+
     function readOrder() {
         const rows = new Set();
-        for (const link of links(document)) {
+        const foundLinks = links(document);
+        for (const link of foundLinks) {
             let row = link.parentElement;
             while (row && row !== document.body &&
-                   !(shown(row, specs).length && shown(row, quantities).length)) row = row.parentElement;
+                   !(shown(row, specs).length && hasQuantityCue(row))) row = row.parentElement;
             if (!row || row === document.body) return {error: '订单中存在无法核对的商品'};
             rows.add(row);
         }
-        const items = [...rows].map(row => readItem(row).item);
-        if (!items.length || items.includes(undefined)) return {error: '订单商品 ID、SKU、规格或数量不明确'};
+        const items = [];
+        for (const row of rows) {
+            const parsed = readItem(row);
+            if (parsed.error) return {error: 'order-item', fields: parsed.fields};
+            items.push(parsed.item);
+        }
+        if (!items.length) return {error: '订单商品 ID、SKU、规格或数量不明确'};
         const text = compact(document.body.innerText);
-        const counts = [...text.matchAll(/共(?:计)?(\d+)件(?:商品|宝贝)?/g)];
-        if (counts.length !== 1 || Number(counts[0][1]) !== items.reduce((sum, item) => sum + item.quantity, 0))
+        const counts = [...text.matchAll(/共(?:计)?(\d+)件(?:商品|宝贝)?/g)].map(m => Number(m[1]));
+        const expectedTotal = items.reduce((sum, item) => sum + item.quantity, 0);
+        if (!counts.length || counts.some(n => n !== expectedTotal))
             return {error: '订单商品总件数缺失或不一致'};
 
         const lines = document.body.innerText.split('\n').map(clean);
@@ -192,21 +205,37 @@
             (/收货地址|默认地址|寄送至/.test(text) && hasPhoneLine);
         if (!hasAddress)
             return {error: '订单缺少收货地址，请先在淘宝设置默认收货地址'};
-        const shipping = lines.map(compact).filter(line => /运费|包邮/.test(line) &&
-            !/实付|应付|需付款|支付金额/.test(line));
+        const compactLines = lines.map(compact).filter(Boolean);
+        const shippingValOnly = /^(?:包邮|免运费|免邮|快递包邮|快递免邮|[￥¥]\d+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?元)$/;
+        const mergedShipping = [];
+        for (let i = 0; i < compactLines.length; i++) {
+            if (/^运费[：:]?$/.test(compactLines[i]) && i + 1 < compactLines.length &&
+                shippingValOnly.test(compactLines[i + 1])) {
+                mergedShipping.push(compactLines[i] + compactLines[i + 1]);
+                i++;
+            } else {
+                mergedShipping.push(compactLines[i]);
+            }
+        }
+        const shipping = mergedShipping.filter(line => /运费|包邮|免邮/.test(line) &&
+            !/实付|应付|需付款|支付金额|运费险/.test(line));
         if (!shipping.length || shipping.some(line =>
-            !/^(?:包邮|免运费|运费[：:]?(?:包邮|免运费|[￥¥]\d+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?元))$/.test(line)) ||
+            !/^(?:(?:普通配送)?(?:快递)?(?:包邮|免运费|免邮)|运费[：:]?(?:包邮|免运费|免邮|[￥¥]\d+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?元))$/.test(line)) ||
             /待计算|计算中|加载中|到付|定金|尾款/.test(text))
             return {error: '无法确认含运费的最终实付款'};
         const totalLabelOnly = /^(?:实付款?|应付(?:金额|款)?|实付金额|需付款|支付金额)(?:[（(][^）)]{1,12}[）)])?[：:]?$/;
         const currencyOnly = /^[¥￥]\d+(?:\.\d{1,2})?$/;
-        const compactLines = lines.map(compact).filter(Boolean);
+        const numberOnly = /^\d+(?:\.\d{1,2})?$/;
         const merged = [];
         for (let i = 0; i < compactLines.length; i++) {
             if (totalLabelOnly.test(compactLines[i]) && i + 1 < compactLines.length &&
                 currencyOnly.test(compactLines[i + 1])) {
                 merged.push(compactLines[i] + compactLines[i + 1]);
                 i++;
+            } else if (totalLabelOnly.test(compactLines[i]) && i + 2 < compactLines.length &&
+                /^[¥￥]$/.test(compactLines[i + 1]) && numberOnly.test(compactLines[i + 2])) {
+                merged.push(compactLines[i] + compactLines[i + 1] + compactLines[i + 2]);
+                i += 2;
             } else {
                 merged.push(compactLines[i]);
             }
@@ -233,6 +262,9 @@
             source: found.source,
             count: found.count,
             reason: found.reason,
+            iframes: found.iframes || 0,
+            shadows: found.shadows || 0,
+            cashierBlocked: Boolean(found.cashierBlocked),
         };
         if (cart) {
             if (found.state === 'missing') return {error: 'checkout-missing', checkout: checkoutInfo};
@@ -241,29 +273,13 @@
                 return {error: 'checkout-disabled', checkout: checkoutInfo};
             }
         } else if (found.state !== 'ready') {
-            return {error: '提交按钮缺失、不可用或有歧义'};
+            return {error: 'submit-' + found.state, checkout: checkoutInfo};
         }
         return {data, button: found.button, checkout: checkoutInfo};
     }
 
-    // Python 只向本任务的当前文档签发一次很短的点击许可。滚动、悬浮或鼠标按下
-    // 都可能改变价格，故在官网收到 click 之前还要对照整份快照。
-    window.secKillScheduled = (token, expected, ttl, allowPresaleDisabled = false) => {
-        if (token !== key || used) return null;
-        const view = inspect(!expected && Boolean(allowPresaleDisabled));
-        if (view.error) return expected ? null : view;
-        if (!expected) {
-            // 只有完整核对成功后才锁定选择，读取失败时允许本人重新勾选。
-            if (cart) frozen = true;
-            return cart ? {items: view.data.items, checkout: view.checkout} : view.data;
-        }
-        if (!view.data || !view.button || view.checkout?.state !== 'ready' ||
-            pending || JSON.stringify(view.data) !== JSON.stringify(expected)) return null;
-        pending = {button: view.button, data: JSON.stringify(expected), start: Date.now(), ttl};
-        return view.button;
-    };
-
-    window.addEventListener('click', event => {
+    const attachedWindows = new WeakSet();
+    function handleClick(event) {
         const target = event.composedPath?.()[0] || event.target;
         const direct = target.closest?.(boxes);
         // 部分页面在关联标签上处理勾选，阻止浏览器向原生复选框转发 click。
@@ -304,7 +320,7 @@
                 if (accepted) {
                     used = true;
                     submitter = button;
-                    allowFormSubmitUntil = cart ? Date.now() + 5000 : 0;
+                    allowFormSubmitUntil = Date.now() + 5000;
                     window.secKillAccepted(key, cart ? 'checkout' : 'submit');
                     setTimeout(() => { submitter = null; }, 0);
                 }
@@ -315,18 +331,43 @@
                 event.stopImmediatePropagation();
             }
         }
-    }, true);
-    window.addEventListener('submit', event => {
+    }
+    function handleSubmit(event) {
         if (submitter && (event.submitter === submitter || !event.submitter)) {
             submitter = null;
             allowFormSubmitUntil = 0;
             return;
         }
-        if (cart && used && allowFormSubmitUntil && Date.now() <= allowFormSubmitUntil) {
+        if (used && allowFormSubmitUntil && Date.now() <= allowFormSubmitUntil) {
             allowFormSubmitUntil = 0;
             return;
         }
         event.preventDefault();
         event.stopImmediatePropagation();
-    }, true);
+    }
+    function attachWindow(win) {
+        if (!win || attachedWindows.has(win)) return;
+        attachedWindows.add(win);
+        win.addEventListener('click', handleClick, true);
+        win.addEventListener('submit', handleSubmit, true);
+    }
+    attachWindow(window);
+
+    // Python 只向本任务的当前文档签发一次很短的点击许可。滚动、悬浮或鼠标按下
+    // 都可能改变价格，故在官网收到 click 之前还要对照整份快照。
+    window.secKillScheduled = (token, expected, ttl, allowPresaleDisabled = false) => {
+        if (token !== key || used) return null;
+        const view = inspect(!expected && Boolean(allowPresaleDisabled));
+        if (view.error) return expected ? null : view;
+        if (!expected) {
+            // 只有完整核对成功后才锁定选择，读取失败时允许本人重新勾选。
+            if (cart) frozen = true;
+            return cart ? {items: view.data.items, checkout: view.checkout} : view.data;
+        }
+        if (!view.data || !view.button || view.checkout?.state !== 'ready' ||
+            pending || JSON.stringify(view.data) !== JSON.stringify(expected)) return null;
+        attachWindow(view.button.ownerDocument?.defaultView);
+        pending = {button: view.button, data: JSON.stringify(expected), start: Date.now(), ttl};
+        return view.button;
+    };
 })

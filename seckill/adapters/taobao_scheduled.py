@@ -60,8 +60,9 @@ _CHECKOUT_SOURCES = {
 }
 _CHECKOUT_REASONS = {
     "none": "可点击",
-    "not-found": "未命中结算按钮选择器",
+    "not-found": "未命中按钮选择器",
     "multiple": "存在多个可见候选",
+    "cashier-blocked": "命中收银台或支付弹窗排除规则",
     "not-on-sale": "未开售或倒计时暂不可点",
     "native-disabled": "原生禁用属性",
     "aria-disabled": "aria-disabled 禁用",
@@ -72,8 +73,8 @@ _CHECKOUT_REASONS = {
 }
 
 
-def _checkout_diagnostic(info: Any) -> str:
-    """只显示预定义的结算按钮状态、来源、候选数和禁用原因，不回显页面内容。"""
+def _button_diagnostic(info: Any, label: str = "结算按钮", include_context: bool = False) -> str:
+    """只显示预定义的按钮状态、来源、候选数和禁用原因，不回显页面内容。"""
     if not isinstance(info, dict):
         return ""
     state = info.get("state")
@@ -90,8 +91,25 @@ def _checkout_diagnostic(info: Any) -> str:
     shown_count = count if count < 10 else "10+"
     parts = [f"来源 {_CHECKOUT_SOURCES[source]}", f"候选数 {shown_count}"]
     if state != "ready":
-        parts.append(f"原因 {_CHECKOUT_REASONS[reason]}")
-    return f"结算按钮 {_CHECKOUT_STATES[state]}（{'，'.join(parts)}）"
+        reason_text = _CHECKOUT_REASONS[reason]
+        if reason == "not-found":
+            reason_text = f"未命中{label}选择器"
+        parts.append(f"原因 {reason_text}")
+    if include_context:
+        iframes = info.get("iframes")
+        shadows = info.get("shadows")
+        cashier_blocked = info.get("cashierBlocked")
+        if type(iframes) is int and iframes >= 0:
+            parts.append(f"同源框架 {iframes if iframes < 10 else '10+'}")
+        if type(shadows) is int and shadows >= 0:
+            parts.append(f"影子根 {shadows if shadows < 10 else '10+'}")
+        if isinstance(cashier_blocked, bool):
+            parts.append(f"收银台排除 {'是' if cashier_blocked else '否'}")
+    return f"{label} {_CHECKOUT_STATES[state]}（{'，'.join(parts)}）"
+
+
+def _checkout_diagnostic(info: Any) -> str:
+    return _button_diagnostic(info, label="结算按钮", include_context=False)
 
 
 def _field_diagnostic(fields: Any) -> str:
@@ -231,6 +249,14 @@ class ScheduledCheckout(_CartCheckout):
                         message += "。本机诊断：" + diag
                 raise _CartReadError(message or "购物车页面发生变化，请等待页面加载完成",
                                      code if isinstance(code, str) else "")
+            if code == "order-item":
+                raise _Halt("订单商品 ID、SKU、规格或数量不明确" + _field_diagnostic(data.get("fields")))
+            if isinstance(code, str) and code.startswith("submit-"):
+                diag = _button_diagnostic(data.get("checkout"), label="提交按钮", include_context=True)
+                msg = "提交按钮缺失、不可用或有歧义"
+                if diag:
+                    msg += "。本机诊断：" + diag
+                raise _Halt(msg)
             raise _Halt(code or "页面状态异常")
         return data
 
@@ -408,7 +434,23 @@ class ScheduledCheckout(_CartCheckout):
             raise _Halt("点击前页面或订单信息已变化")
         self._tick()
         self.phase = action
-        handle.click(timeout=ttl, no_wait_after=True)
+        in_subframe = handle.evaluate("el => el.ownerDocument !== document")
+        if in_subframe:
+            point = handle.evaluate("""el => {
+                const frame = el.ownerDocument?.defaultView?.frameElement;
+                if (!frame) return null;
+                frame.scrollIntoView({block: 'center', inline: 'center'});
+                el.scrollIntoView({block: 'center', inline: 'center'});
+                const fr = frame.getBoundingClientRect();
+                const er = el.getBoundingClientRect();
+                if (er.width <= 0 || er.height <= 0) return null;
+                return {x: fr.left + er.left + er.width / 2, y: fr.top + er.top + er.height / 2};
+            }""")
+            if not isinstance(point, dict):
+                raise _Halt("点击前子框架按钮位置无效")
+            self.page.mouse.click(point["x"], point["y"])
+        else:
+            handle.click(timeout=ttl, no_wait_after=True)
         if action == "checkout":
             logger.info("淘宝已点击结算按钮（accepted=%s），等待确认订单页", self.accepted or "pending")
             self.set_phase(TaskStatus.FIRING, "已点击结算，正在等待淘宝确认订单页")
@@ -434,13 +476,18 @@ class ScheduledCheckout(_CartCheckout):
         ]
         if host in _ORDERS and safe_state == "unknown":
             try:
-                raw_missing = self.page.evaluate("() => window.secKillReviewDiagnostic?.() || []")
+                raw_diag = self.page.evaluate("() => window.secKillReviewDiagnostic?.() || null")
             except Error:
-                raw_missing = []
+                raw_diag = None
+            raw_missing = raw_diag.get("missing") if isinstance(raw_diag, dict) else raw_diag
             if isinstance(raw_missing, list):
                 labels = [_REVIEW_MISSING_LABELS[k] for k in raw_missing if isinstance(k, str) and k in _REVIEW_MISSING_LABELS]
                 if labels:
                     parts.append("缺失项 " + "、".join(labels))
+            if isinstance(raw_diag, dict):
+                submit_diag = _button_diagnostic(raw_diag.get("submit"), label="提交按钮", include_context=True)
+                if submit_diag:
+                    parts.append(submit_diag)
         return "本机诊断：" + "，".join(parts)
 
     def _review(self, cart: dict, decision: dict) -> dict:
