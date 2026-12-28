@@ -65,10 +65,12 @@ class SeckillScheduler(threading.Thread):
         try:
             self._run()
         except StepInterrupted:
+            logger.info("抢单任务已中止（platform=%s）", self.task.platform)
             self._phase(TaskStatus.CANCELLED, "已中止")
             self.bus.emit(EventKind.CANCELLED, "抢单已中止", "warning")
         except Exception as exc:  # noqa: BLE001 - 兜底，保证浏览器一定被关掉
             if isinstance(self.adapter, TaobaoAdapter):
+                logger.warning("淘宝流程异常终止（%s）", type(exc).__name__)
                 self._phase(TaskStatus.FAILED, "淘宝流程异常")
                 self.bus.emit(EventKind.ERROR, "请检查浏览器是否可用，若已提交请先在淘宝核对订单", "error")
                 return
@@ -168,6 +170,7 @@ class SeckillScheduler(threading.Thread):
             self._phase(TaskStatus.WAITING, "等待打开淘宝")
             if not self._wait_until(self.task.target_time):
                 raise StepInterrupted("用户中止")
+        logger.info("淘宝任务启动（mode=%s，timeout=%ss）", self.task.taobao_mode, self.task.timeout_seconds)
         self._phase(TaskStatus.PREPARING, "请在浏览器中完成淘宝购物车操作")
         self._browser = BrowserSession(profile_dir=self.session_mgr.dir, standard=True)
         self._browser.start()
@@ -178,11 +181,14 @@ class SeckillScheduler(threading.Thread):
         else:
             result = adapter.checkout(self._browser, self.task)
         if result.detail.get("rehearsed"):
+            logger.info("淘宝定时演练通过：%s", result.message)
             self._phase(TaskStatus.REHEARSED, result.message)
         elif result.ok:
+            logger.info("淘宝任务成功：%s", result.message)
             self._phase(TaskStatus.SUCCEEDED, "淘宝已确认下单")
             self.bus.emit(EventKind.SUCCESS, result.message, "success")
         else:
+            logger.warning("淘宝任务未确认：%s", result.message)
             self._phase(TaskStatus.FAILED, "淘宝下单未确认")
             self.bus.emit(EventKind.FAILURE, result.message, "error")
 

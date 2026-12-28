@@ -50,7 +50,7 @@
     const strictSubmit = /^(?:确认)?提交订单$/;
     const receipt = /^(?:订单提交成功|下单成功|订单创建成功)[！!。]?(?:订单(?:编号|号)[：:]?\d{8,})?$/;
     const orderNumber = /订单(?:编号|号)[：:]?\d{8,}/;
-    const total = /(?:(?:实付款|应付金额|实付金额|需付款)[：:]?[¥￥]?|合计[：:]?[¥￥])\d[\d,]*(?:\.\d+)?/g;
+    const total = /(?:(?:实付款?|应付(?:金额|款)?|实付金额|需付款|支付金额)(?:[（(][^）)\n]{1,12}[）)])?[：:]?[¥￥]?|合计(?:[（(][^）)\n]{1,12}[）)])?[：:]?[¥￥])\d[\d,]*(?:\.\d+)?/g;
     const unavailable = /售罄|售完|库存不足|库存为?0件|无货|缺货|已下架|已失效|无法购买|不可购买|无法配送|暂不支持配送|超出限购/;
     const boxes = 'input[type=checkbox], [role=checkbox]';
     const isContainerGuard = el => !!el.querySelector?.(`${boxes}, a[href*="item.taobao.com"], a[href*="detail.tmall.com"]`);
@@ -358,13 +358,31 @@
             }
         }
         if (unavailable.test(text)) return 'stock';
-        const amount = text.match(total)?.join('|');
-        if (!amount || !/确认订单|核对订单|确认收货地址/.test(text) ||
-            !/商品信息|商品明细|商品清单|数量|规格/.test(text) ||
-            !/提交订单|确认提交/.test(text)) return 'unknown';
-        if (!reviewedAmount) reviewedAmount = amount;
-        return reviewedAmount === amount ? 'review' : 'changed';
+        const checks = reviewChecks(text);
+        if (!checks.amount || !checks.header || !checks.item || !checks.submitCue) return 'unknown';
+        if (!reviewedAmount) reviewedAmount = checks.amount;
+        return reviewedAmount === checks.amount ? 'review' : 'changed';
     }
+
+    function reviewChecks(text) {
+        const amount = text.match(total)?.join('|') || '';
+        const header = /确认订单|核对订单|收货地址|订单信息|订单明细|付款明细/.test(text);
+        const item = /商品信息|商品明细|商品清单|宝贝|数量|规格|小计|共\d+件/.test(text) ||
+            [...document.querySelectorAll('a[href*="item.taobao.com"], a[href*="detail.tmall.com"]')].some(visible);
+        const submitCue = /提交订单|确认提交/.test(text);
+        return {amount, header, item, submitCue};
+    }
+
+    window.secKillReviewDiagnostic = () => {
+        if (!document.body) return ['body'];
+        const checks = reviewChecks(compact(document.body.innerText));
+        const missing = [];
+        if (!checks.amount) missing.push('amount');
+        if (!checks.header) missing.push('header');
+        if (!checks.item) missing.push('item');
+        if (!checks.submitCue) missing.push('submit');
+        return missing;
+    };
 
     window.secKillStatus = current => {
         phase = current;

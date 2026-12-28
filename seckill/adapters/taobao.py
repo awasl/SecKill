@@ -130,17 +130,23 @@ class _CartCheckout:
             return "home"
         return "unknown"
 
-    def _follow_popup(self) -> None:
+    def _follow_popup(self) -> bool:
         if self.phase == "start":
             allowed = {_CART, *_LOGIN}
         elif self.phase == "checkout":
             allowed = _ORDERS
         else:
-            return
+            return False
         for page in self.page.context.pages:
             if page != self.page and _host(page.url) in allowed and page.opener() == self.page:
                 self.page = page
-                return
+                return True
+        if self.phase == "checkout" and _host(self.page.url) not in _ORDERS:
+            order_pages = [p for p in self.page.context.pages if p != self.page and _host(p.url) in _ORDERS]
+            if len(order_pages) == 1:
+                self.page = order_pages[0]
+                return True
+        return False
 
     def _advance(self, status: str) -> OrderResult | None:
         if self.phase == "result":

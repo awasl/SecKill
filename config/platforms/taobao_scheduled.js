@@ -23,6 +23,7 @@
     let frozen = false;
     let selectionChanged = false;
     let submitter = null;
+    let allowFormSubmitUntil = 0;
     let used = false;
 
     function links(row) {
@@ -191,14 +192,28 @@
             (/收货地址|默认地址|寄送至/.test(text) && hasPhoneLine);
         if (!hasAddress)
             return {error: '订单缺少收货地址，请先在淘宝设置默认收货地址'};
-        const shipping = lines.map(compact).filter(line => /运费|包邮/.test(line));
+        const shipping = lines.map(compact).filter(line => /运费|包邮/.test(line) &&
+            !/实付|应付|需付款|支付金额/.test(line));
         if (!shipping.length || shipping.some(line =>
             !/^(?:包邮|免运费|运费[：:]?(?:包邮|免运费|[￥¥]\d+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?元))$/.test(line)) ||
             /待计算|计算中|加载中|到付|定金|尾款/.test(text))
             return {error: '无法确认含运费的最终实付款'};
-        const totals = lines.map(compact).filter(line => /实付|应付金额|需付款|应付款|支付金额/.test(line));
+        const totalLabelOnly = /^(?:实付款?|应付(?:金额|款)?|实付金额|需付款|支付金额)(?:[（(][^）)]{1,12}[）)])?[：:]?$/;
+        const currencyOnly = /^[¥￥]\d+(?:\.\d{1,2})?$/;
+        const compactLines = lines.map(compact).filter(Boolean);
+        const merged = [];
+        for (let i = 0; i < compactLines.length; i++) {
+            if (totalLabelOnly.test(compactLines[i]) && i + 1 < compactLines.length &&
+                currencyOnly.test(compactLines[i + 1])) {
+                merged.push(compactLines[i] + compactLines[i + 1]);
+                i++;
+            } else {
+                merged.push(compactLines[i]);
+            }
+        }
+        const totals = merged.filter(line => /实付|应付金额|需付款|应付款|支付金额/.test(line));
         if (totals.length !== 1) return {error: '最终实付款缺失或有歧义'};
-        const amount = totals[0].match(/^(?:实付款|应付金额|实付金额|需付款|应付款)[：:]?[¥￥](\d+(?:\.\d{1,2})?)$/);
+        const amount = totals[0].match(/^(?:实付款?|应付(?:金额|款)?|实付金额|需付款|支付金额)(?:[（(][^）)]{1,12}[）)])?[：:]?[¥￥](\d+(?:\.\d{1,2})?)$/);
         if (!amount) return {error: '最终实付款格式异常'};
         return {items, address, recipient, shipping, total: amount[1]};
     }
@@ -289,6 +304,7 @@
                 if (accepted) {
                     used = true;
                     submitter = button;
+                    allowFormSubmitUntil = cart ? Date.now() + 5000 : 0;
                     window.secKillAccepted(key, cart ? 'checkout' : 'submit');
                     setTimeout(() => { submitter = null; }, 0);
                 }
@@ -301,8 +317,13 @@
         }
     }, true);
     window.addEventListener('submit', event => {
-        if (submitter && event.submitter === submitter) {
+        if (submitter && (event.submitter === submitter || !event.submitter)) {
             submitter = null;
+            allowFormSubmitUntil = 0;
+            return;
+        }
+        if (cart && used && allowFormSubmitUntil && Date.now() <= allowFormSubmitUntil) {
+            allowFormSubmitUntil = 0;
             return;
         }
         event.preventDefault();
