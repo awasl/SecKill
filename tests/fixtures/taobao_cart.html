@@ -1,0 +1,39 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>购物车</title>
+<header>退出登录</header>
+<label><input type="checkbox" id="all">全选</label>
+<main>
+  <div>
+    <input type="checkbox" id="first">
+    <a href="https://item.taobao.com/item.htm?id=18">模拟商品</a>
+    <span>规格 A</span>
+    <input type="number" value="1">
+  </div>
+  <div>
+    <input type="checkbox" id="second">
+    <a href="https://item.taobao.com/item.htm?id=18">模拟商品</a>
+    <span>规格 B</span>
+    <input type="number" value="1">
+  </div>
+</main>
+<output></output>
+<button id="checkout">结算</button>
+<script>
+  const rows = document.querySelectorAll('main input[type=checkbox]');
+  const count = () => [...rows].filter(el => el.checked).length;
+  function update() {
+    document.querySelector('output').textContent = '已选商品 ' + count() + ' 件';
+  }
+  document.querySelector('#all').onchange = event => {
+    for (const box of rows) box.checked = event.target.checked;
+  };
+  document.addEventListener('change', update);
+  update();
+  document.querySelector('#checkout').onclick = () => {
+    window.recordAction('checkout', [...rows].map(row => row.checked));
+    const url = 'https://buy.taobao.com/order/confirm_order.htm';
+    if (window.popup) window.open(url);
+    else location.href = url;
+  };
+</script>
