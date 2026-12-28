@@ -11,10 +11,12 @@ from playwright.sync_api import Error, TimeoutError
 from ..core.clock import Clock
 from ..core.events import EventKind
 from ..core.models import BEIJING, OrderResult, SeckillTask, TaskStatus, parse_limit
+from ..utils.logger import get_logger
 from ..utils.paths import data_dir, resource_dir
 from .base import StepInterrupted
 from .taobao import _CartCheckout, _host, _install_script, _ORDERS, _UNCERTAIN, TaobaoAdapter
 
+logger = get_logger(__name__)
 _RESOURCES = resource_dir() / "config/platforms"
 _LATE_SECONDS = 2
 _CART_ERRORS = {
@@ -23,7 +25,9 @@ _CART_ERRORS = {
     "unavailable": "所选商品已失效或库存不足，请取消勾选",
     "item": "商品行信息不完整或有歧义",
     "incomplete-at-click": "勾选时商品信息尚未就绪，请等页面加载完成后取消勾选并重新勾选",
-    "reselect": "请先取消预选，设置数量后逐行勾选，勿点全选",
+    "reselect": "未识别到本次逐行勾选，可能是预选、全选或商品行已刷新，请取消后逐行重新勾选",
+    "quantity-changed": "勾选后实际购买数量已变化，请核对件数后重新勾选",
+    "item-changed": "勾选后商品、SKU、标题或规格已变化，请核对后重新勾选",
     "count": "已选行数与官网汇总不符或汇总缺失，请检查其他已选商品",
     "checkout": "结算按钮缺失、不可用或有歧义，请检查购物车",
     "duplicate": "同一 SKU 存在重复商品行，请只保留一行勾选",
@@ -53,7 +57,10 @@ def _field_diagnostic(fields: Any) -> str:
             return ""
         origin = f"（{sources[source]} {count if count < 10 else '10+'}）" if count else ""
         details.append(f"{name} {states[state]}{origin}")
-    return "。本机诊断（首个异常行）" + "，".join(details)
+    hint = ""
+    if fields["quantity"]["state"] == "missing":
+        hint = "。未找到实际购买数量，限购提示仅表示上限"
+    return hint + "。本机诊断（首个异常行）" + "，".join(details)
 
 
 class _Halt(Exception):
@@ -189,7 +196,7 @@ class ScheduledCheckout(_CartCheckout):
         self.panel = self.page.context.new_page()
         self.panel.set_content((_RESOURCES / "taobao_confirm.html").read_text(encoding="utf-8"))
         self.page.bring_to_front()
-        self.bus.emit(EventKind.SESSION, "请取消预选，设置数量并逐行勾选，再切换到「SecKill 本机核对」标签页读取商品。")
+        self.bus.emit(EventKind.SESSION, "请取消预选，核对实际数量后逐行勾选，数量正确无需调整。切换到「SecKill 本机核对」标签页读取商品。")
 
     def _read_selection(self) -> dict:
         while True:
@@ -214,6 +221,8 @@ class ScheduledCheckout(_CartCheckout):
                 self._tick()
                 message = f"读取失败：{reason}。修正后请再次点击「读取所选商品」。"
                 if self.panel.evaluate("retryRead", message):
+                    # 核对页关闭后也能排查。这里只记录固定提示和白名单字段状态。
+                    logger.warning("淘宝购物车读取失败：%s", reason)
                     self.bus.log(message, "warning")
             self._pause(0.5)
 

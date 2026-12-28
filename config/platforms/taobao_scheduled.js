@@ -1,7 +1,7 @@
 // 只读官网显示的商品行、订单汇总和收货信息。无法唯一识别时拒绝操作。
 (({visible, disabled, compact, checkout, submit, boxes, controls, rowFor, itemFor, status}, key) => {
     const cart = location.host === 'cart.taobao.com';
-    const choices = new WeakMap();
+    let choices = new WeakMap();
     const buttons = 'button, a, [role=button], #J_Go, #submitOrder, input[type=submit], ' +
         '[class*="submitBtn" i], [class*="submitOrder" i], [class*="checkoutBtn" i], .go-btn';
     const product = 'a[href*="item.taobao.com"], a[href*="detail.tmall.com"]';
@@ -9,12 +9,16 @@
     const specs = '[class*="sku" i], [class*="prop" i], [class*="spec" i], [class*="variant" i], ' +
         '[aria-label="商品规格"], [aria-label="规格"]';
     const amountGroup = '[class*="quantity" i], [class*="itemAmount" i], [class*="item-amount" i], ' +
-        '[class*="amountWrap" i], [aria-label="商品数量"], [aria-label="数量"]';
+        '[class*="amountWrap" i], [aria-label="商品数量"], [aria-label="购买数量"], [aria-label="数量"]';
     const quantities = `${amountGroup}, :is(${amountGroup}) input, input[type=number], ` +
         'input[class*="amount" i], input[name="quantity" i], input[name="amount" i], [role="spinbutton"]';
     const label = el => compact(el.innerText || el.value || '');
     const shown = (root, selector) => [...root.querySelectorAll(selector)].filter(visible);
     const clean = text => text.trim().replace(/\s+/g, ' ');
+    const limitHint = '[class*="limit" i], [class*="max" i], [class*="quota" i], ' +
+        'input[name*="max" i], input[name*="limit" i], input[name*="quota" i], ' +
+        '[aria-label*="限购"], [aria-label*="上限"], [aria-label*="最多"]';
+    const quantityLabel = /^(?:商品|购买)?数量\s*[：:]?\s*(\d+)\s*件?$/;
     let pending = null;
     let frozen = false;
     let selectionChanged = false;
@@ -43,6 +47,43 @@
         const values = [...query, ...attributes];
         const source = query.length && attributes.length ? 'both' : query.length ? 'link' : 'attribute';
         return {values, source};
+    }
+
+    function readQuantity(row, field) {
+        // 限购文案、上限属性和加减按钮都不能提供当前件数。
+        const excluded = 'button, a, [role=button], input[type=checkbox], ' + limitHint;
+        function inside(el, selector) {
+            const node = el.closest(selector);
+            return node !== row && row.contains(node);
+        }
+        const counters = shown(row, quantities).filter(el => !inside(el, excluded));
+        const labels = shown(row, 'span, div, p, label, output, td').filter(el =>
+            quantityLabel.test(el.innerText.trim()) && !el.querySelector('input, button, a') &&
+            !inside(el, excluded + ', ' + titles + ', ' + specs));
+        const nodes = [...new Set([...counters, ...labels])];
+        const amounts = nodes.filter(el => !nodes.some(other => other !== el && el.contains(other)));
+        const values = amounts.map(el => {
+            const before = el.previousSibling?.textContent.trim() || el.previousElementSibling?.textContent.trim() || '';
+            if (el.querySelector(limitHint) || /(?:限购|上限|最多|最大)(?:数量)?\s*[：:]?$/.test(before)) return '';
+            if (el.matches('input')) return el.value.trim();
+            const text = el.innerText.trim();
+            const explicit = text.match(quantityLabel);
+            if (explicit) return explicit[1];
+            if (shown(el, 'button, [role=button]').length === 2) {
+                const stepper = text.match(/^[-−－]\s*(\d+)\s*[+＋]$/);
+                if (stepper) return stepper[1];
+            }
+            return text.replace(/^[×xX]\s*/, '').replace(/\s*件$/, '');
+        });
+        const control = amounts[0];
+        const input = control?.matches('input');
+        const value = values[0];
+        const valid = /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value)) &&
+            (!input || (['text', 'number', 'tel'].includes(control.type) && control.validity.valid &&
+                (!control.max || Number(value) <= Number(control.max))));
+        const mismatch = counters.some(el => el.hasAttribute('aria-valuenow') &&
+            el.getAttribute('aria-valuenow') !== value);
+        return field('quantity', values, input ? 'input' : 'text', valid, amounts.length > 1 || mismatch);
     }
 
     function readItem(row) {
@@ -76,18 +117,7 @@
         const variant = field('variant', variants.length ? [variants.join(' ')] : [], 'text',
             !variants.some(value => /请选择规格|请选择属性|加载中/.test(value)), ambiguous, variants.length);
 
-        // 步进器的容器文本通常只有加减号，数量取自唯一可见的输入框或数量文本。
-        const nodes = shown(row, quantities).filter(el => !el.matches('button, a, [role=button], input[type=checkbox]'));
-        const amounts = nodes.filter(el => !nodes.some(other => other !== el && el.contains(other)));
-        const values = amounts.map(el => (el.matches('input') ? el.value : el.innerText)
-            .trim().replace(/^(?:数量[：:]?|[×xX])\s*/, ''));
-        const control = amounts[0];
-        const input = control?.matches('input');
-        const valid = positive(values[0]) && Number.isSafeInteger(Number(values[0])) &&
-            (!input || (['text', 'number', 'tel'].includes(control.type) && control.validity.valid));
-        const mismatch = nodes.some(el => el.hasAttribute('aria-valuenow') &&
-            el.getAttribute('aria-valuenow') !== values[0]);
-        const qty = field('quantity', values, input ? 'input' : 'text', valid, amounts.length > 1 || mismatch);
+        const qty = readQuantity(row, field);
         if (!id || !sku || !title || !variant || !qty) return {error: 'item', fields};
         return {item: {id, sku, title, variant, quantity: Number(qty)}};
     }
@@ -108,9 +138,13 @@
             const parsed = readItem(row);
             if (parsed.error) return parsed;
             const item = parsed.item;
-            if (choices.get(box) === null) return {error: 'incomplete-at-click'};
-            if (choices.get(box) !== JSON.stringify([current.key, item]))
-                return {error: 'reselect'};
+            // 勾选可能更新优惠文字或重绘复选框。只在首次核对前允许同一行替换已移除的控件。
+            const choice = choices.get(row);
+            if (!choice || (choice.box !== box && (frozen || choice.box.isConnected))) return {error: 'reselect'};
+            if (!choice.item) return {error: 'incomplete-at-click'};
+            if (choice.item.quantity !== item.quantity) return {error: 'quantity-changed'};
+            if (JSON.stringify(choice.item) !== JSON.stringify(item)) return {error: 'item-changed'};
+            choice.box = box;
             items.push(item);
         }
         if (!items.length) return {error: 'unselected'};
@@ -191,15 +225,27 @@
     };
 
     window.addEventListener('click', event => {
-        const box = event.target.closest(boxes);
+        const direct = event.target.closest(boxes);
+        // 部分页面在关联标签上处理勾选，阻止浏览器向原生复选框转发 click。
+        let box = direct;
+        if (cart && !box && !event.target.closest(buttons + ', input')) {
+            const linked = event.target.closest('label')?.control;
+            if (linked?.matches('input[type=checkbox]')) box = linked;
+        }
         if (cart && box && event.isTrusted && !pending && !used) {
             if (frozen) selectionChanged = true;
-            const selecting = box.matches('input') ? box.checked : box.getAttribute('aria-checked') === 'false';
-            const current = itemFor(box);
-            if (selecting && current && !current.unavailable) {
-                const {item} = readItem(rowFor(box));
-                choices.set(box, item ? JSON.stringify([current.key, item]) : null);
-            } else choices.delete(box);
+            const row = rowFor(box);
+            if (!row) {
+                // 店铺级勾选或全选不能继承旧的逐行选择。
+                choices = new WeakMap();
+                return;
+            }
+            let selecting = box.getAttribute('aria-checked') === 'false';
+            if (box.matches('input')) selecting = direct ? box.checked : !box.checked;
+            const [control] = controls(row);
+            if (selecting && !itemFor(control).unavailable) {
+                choices.set(row, {box: control, item: readItem(row).item});
+            } else choices.delete(row);
             return;
         }
         const button = event.target.closest(buttons) || event.target;
