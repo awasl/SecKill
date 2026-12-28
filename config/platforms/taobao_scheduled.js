@@ -181,8 +181,16 @@
         };
         const address = field(/^(?:寄送至|收货地址)\s*[：:]\s*/);
         const recipient = field(/^收货人\s*[：:]\s*/);
-        if (!address || !/\d[\d *-]{3,}\d/.test(recipient) || /请选择|待填写|请填写|新增地址/.test(address + recipient))
-            return {error: '收货地址或收货人不明确'};
+        const missingPrompt = /暂无收货地址|无收货地址|没有收货地址|您还没有收货地址|未设置收货地址|收货地址为空|请先?(?:添加|新增|设置|填写|选择)收货地址/;
+        const placeholder = /请选择|待填写|请填写|新增地址|请添加|无收货地址/;
+        if (missingPrompt.test(text) || placeholder.test(address + recipient))
+            return {error: '订单缺少收货地址，请先在淘宝设置默认收货地址'};
+        const hasPhoneLine = lines.some(line => !/实付|应付|需付款|合计|运费|商品|订单号|数量/.test(line) &&
+            /(?:1\d{2}\*{4}\d{4}|1[3-9]\d{9}|\d[\d *-]{3,}\d)/.test(line));
+        const hasAddress = Boolean(address) || Boolean(recipient && /\d[\d *-]{3,}\d/.test(recipient)) ||
+            (/收货地址|默认地址|寄送至/.test(text) && hasPhoneLine);
+        if (!hasAddress)
+            return {error: '订单缺少收货地址，请先在淘宝设置默认收货地址'};
         const shipping = lines.map(compact).filter(line => /运费|包邮/.test(line));
         if (!shipping.length || shipping.some(line =>
             !/^(?:包邮|免运费|运费[：:]?(?:包邮|免运费|[￥¥]\d+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?元))$/.test(line)) ||

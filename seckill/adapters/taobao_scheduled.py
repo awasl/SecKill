@@ -310,15 +310,15 @@ class ScheduledCheckout(_CartCheckout):
             lines.append(f"\n{item['title']}\n商品 {item['id']} · SKU {item['sku']}\n"
                          f"{item['variant']} × {item['quantity']}")
         self.panel.evaluate("review", {"summary": "\n".join(lines), "auto": self.auto})
-        self._hint("请在本机核对页确认任务明细，填写收货信息并选择是否授权。")
+        self._hint("请在本机核对页确认任务明细并选择是否授权（收货信息留空默认使用淘宝账号默认收货地址）。")
         while True:
             self._tick()
             self._state()
             decision = self._decision()
             if decision["state"] == "authorized":
                 confirmed, _ = self._cart()
-                if not decision["address"] or not decision["recipient"] or confirmed != cart:
-                    raise _Halt("收货信息缺失或所选商品已变化")
+                if confirmed != cart:
+                    raise _Halt("所选商品已变化")
                 self._tick()
                 return cart, decision
             self._pause(0.5)
@@ -413,7 +413,7 @@ class ScheduledCheckout(_CartCheckout):
         order = self._snapshot()
         if order["items"] != cart["items"]:
             raise _Halt("订单商品、SKU、规格或数量与授权不一致")
-        if any(order[field] != decision[field] for field in ("address", "recipient")):
+        if any(decision.get(field) and order.get(field) != decision[field] for field in ("address", "recipient")):
             raise _Halt("订单收货信息与授权不一致")
         try:
             total = parse_limit(order["total"])

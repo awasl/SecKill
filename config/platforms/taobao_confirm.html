@@ -22,9 +22,9 @@
 <p id="expiry"></p>
 <button id="read">读取所选商品</button>
 <section hidden>
-  <p>请按淘宝确认页的显示填写，保留脱敏符号，省略字段名。仅在本次任务中比对。</p>
-  <label>寄送至<input id="address" autocomplete="off" spellcheck="false" required></label>
-  <label>收货人（含页面显示的联系方式）<input id="recipient" autocomplete="off" spellcheck="false" required></label>
+  <p>默认直接使用淘宝账号的默认收货信息，以下两项均可留空。如需额外核对，可按淘宝确认页显示选填（保留脱敏符号，省略字段名，仅在本次任务中比对）。</p>
+  <label>寄送至（可选，留空默认使用淘宝账号默认收货信息）<input id="address" autocomplete="off" spellcheck="false" placeholder="留空默认使用淘宝账号默认收货信息"></label>
+  <label>收货人（可选，留空默认使用淘宝账号默认收货信息）<input id="recipient" autocomplete="off" spellcheck="false" placeholder="留空默认使用淘宝账号默认收货信息"></label>
   <button id="confirm"></button>
 </section>
 <button id="cancel">取消任务</button>
@@ -66,10 +66,6 @@
       if (!event.isTrusted || decision.state !== 'review' || event.detail > 1) return;
       const address = get('address').value.trim().replace(/\s+/g, ' ');
       const recipient = get('recipient').value.trim().replace(/\s+/g, ' ');
-      if (!address || !recipient) {
-          get('hint').textContent = '请完整填写寄送至和收货人。';
-          return;
-      }
       document.querySelector('section').hidden = true;
       get('expiry').textContent = '';
       get('hint').textContent = '正在核对，请保持电脑唤醒并联网。';
