@@ -1,9 +1,9 @@
 
 # SecKill
 
-配置驱动的自动化抢单工具。Python 3.11+ / PySide6 / Playwright，支持京东与淘宝。
+Python 3.11+ / PySide6 / Playwright。支持京东自动化流程和淘宝购物车人工确认下单。
 
-流程分四个阶段，全部走完才算一次完整抢单：
+京东流程分四个阶段：
 
 1. **校时** —— 连接 NTP 服务器取权威时间，UDP 123 被封时改用 HTTP Date 头估算，精度到毫秒
 2. **登录** —— 复用保存在本地的登录态，失效时才弹出浏览器扫码
@@ -20,11 +20,38 @@
 
 一条命令完成：创建 `.venv`、安装依赖、下载 Chromium 内核（系统装了 Chrome 时内核只作兜底）。
 
-所有日常操作都走这个脚本，`.\seckill.ps1 help` 可随时查看。
+macOS / Linux 可在仓库根目录运行：
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --only-binary=:all: -r requirements.txt
+python -m playwright install chromium
+```
 
 ## 使用
 
-### 图形界面
+### 淘宝购物车
+
+运行 `python main.py`，选择淘宝，链接留空后点「打开淘宝购物车流程」。也可粘贴淘宝购物车或商品 HTTPS 链接。命令行使用同一套可见浏览器流程：
+
+```bash
+python main.py --cli --platform taobao --timeout 300
+python main.py --cli --url "https://cart.taobao.com/cart.htm"
+```
+
+Windows 也可用 `.\seckill.ps1 cli -Platform taobao`。启动后留意终端或图形界面的提示。
+
+1. 在程序打开的浏览器里自行登录、扫码并按官网提示完成验证。商品链接会先打开商品页，请自行选规格、加购，再进入购物车。
+2. 等待「淘宝购物车已就绪」，取消已有勾选，核对每行商品、规格和数量，逐行勾选后点官网「结算」。全选、失效、缺货、勾选后发生变化的商品，以及与页面汇总件数不一致的选择会被拦截。修改规格或数量后请重新勾选。
+3. 等待核对提示，在淘宝确认页逐项核对商品、规格、数量、收货地址、优惠和实付金额。**仅做验收时，到这里就点停止或按 Ctrl+C 退出。** 确实要购买时，由你在官网点一次「提交订单」。若提示变价且已拦截提交，请重新核对。
+4. 程序只在检测到提交操作且淘宝订单页面同时显示成功回执和订单号时报告成功。跳转收银台、超时或关闭窗口后结果仍不明确时，先到「我的淘宝」查单，避免重复下单。付款由你在淘宝自行完成。
+
+淘宝流程使用独立的本地浏览器配置。定时选项控制打开页面的时间，数量在购物车内设置。默认总时限 180 秒，包含登录和订单核对，到期或停止后程序会关闭专用窗口。命令行退出码 `0` 表示已识别回执，`1` 表示未确认，`2` 表示参数有误，`130` 表示中止。淘宝只走一次人工流程，无自动提交、接口重试、付款或订单截图。
+
+页面识别针对桌面版的单行复选框、商品链接、已选件数、结算与提交控件。若页面结构发生变化、已选行未全部加载或提示与页面不一致，请停止任务并在淘宝自行核实。当前回归使用离线模拟页面，仍需本人验收登录后的实际页面。
+
+### 京东图形界面
 
 ```powershell
 .\seckill.ps1 run
@@ -33,7 +60,7 @@
 粘贴商品链接会自动识别平台并提取 SKU，设置数量和开抢时间后点「开始抢单」。
 首次会弹浏览器要求扫码，登录态保存后长期有效。
 
-### 无界面模式
+### 京东无界面模式
 
 ```powershell
 .\seckill.ps1 cli -Url "https://item.jd.com/100014219124.html" -Time "2026-09-10 20:00:00" -Qty 1
@@ -62,7 +89,8 @@ SecKill
 │  ├─ config.yaml              全局配置
 │  └─ platforms/
 │     ├─ jd.yaml               京东
-│     └─ taobao.yaml           淘宝
+│     ├─ taobao.yaml           淘宝入口
+│     └─ taobao.js             淘宝官网选择、金额和回执校验
 ├─ seckill/
 │  ├─ core/
 │  │  ├─ models.py             任务与结果模型
@@ -84,7 +112,7 @@ SecKill
 
 ## 配置
 
-平台流程全部声明在 `config/platforms/*.yaml`，改平台只需改文件。
+淘宝由 `seckill/adapters/taobao.py` 和 `config/platforms/taobao.js` 处理，打包或更新时请一并保留这两个文件。下列 YAML 步骤与接口配置适用于京东等通用适配器。
 
 支持的动作：
 
@@ -126,8 +154,6 @@ api:
 `expect` 判断步骤成败：`status` 比对状态码，`contains` / `not_contains` 匹配响应体。
 Cookie 会自动从浏览器会话带入，无需手填。
 
-淘宝下单走 mtop 接口，`sign` 签名动态生成，配置需要现抓现用。
-
 ## 测试结论
 
 以下是 2026-09 在真实页面上实测的结果，已写进配置：
@@ -135,17 +161,18 @@ Cookie 会自动从浏览器会话带入，无需手填。
 - **京东商品页对未登录的自动化访问直接返回 403 频控页**（跳转 `pc-frequent-pro.pf.jd.com`，页面提示「暂时无法展示该商品的信息」）。配置里已加 `block_markers` 特征检测，命中时报出明确提示。应对办法：先在界面点「重新扫码登录」建立登录态，再开抢。
 - 京东登录页默认展示二维码（`.qrcode-login`），无需切换。
 - 京东未登录时页面顶部也有「我的京东」入口，登录判定只认登录后才存在的 Cookie（`thor` / `pin`）。
-- 淘宝登录页已升级为 havanaone 统一登录，默认展示密码框，配置里通过 XPath 点击「扫码登录」完成切换。
-- 淘宝首页可正常访问，未登录状态下顶部导航含「亲，请登录」。
 
 ### 测试覆盖
 
 ```bash
-PYTHONPATH=. python tests/test_core.py    # 核心逻辑，无需浏览器，秒级
-PYTHONPATH=. python tests/test_e2e.py     # 端到端，需要 Chrome，约 10 秒
+PYTHONPATH=. python tests/test_core.py    # 核心逻辑，含联网 NTP 检查
+PYTHONPATH=. python tests/test_e2e.py     # 本地模拟商店
+python -m unittest discover -s tests -p test_taobao.py -v  # 淘宝离线回归，需 Playwright Chromium
 ```
 
-`tests/test_core.py`（8 项）：重试次数有硬上限、停止指令立刻终止循环、退避等待中可被打断、
+`tests/test_taobao.py` 使用断网的临时浏览器上下文和本地合成页面，覆盖登录、空车、缺货、同款不同规格、预选、全选、选中后变化、新标签页、变价、双击、未提交、拒单、收银台和回执判断等。
+
+`tests/test_core.py`（10 项）：重试次数有硬上限、停止指令立刻终止循环、退避等待中可被打断、
 占位符渲染、NTP 偏移量计算、事件总线监听器异常隔离。
 
 `tests/test_e2e.py`（3 项）基于 `tests/fixtures/mock_shop.html` 模拟商店，
