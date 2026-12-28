@@ -1591,6 +1591,169 @@ class ScheduledCartTest(CartFixture):
         self.assertNotIn("模拟商品", self.messages())
         self.assertEqual(self.actions, self.checkout)
 
+    def test_modern_submit_button_variants_and_shipping_insurance(self):
+        base = """<!doctype html><meta charset=utf-8>
+            <h2>收货地址</h2><p>默认地址 某市某路 8 号</p><p>张某 138****1234</p>
+            <article>
+              <a href="https://item.taobao.com/item.htm?id=18&skuId=22">模拟商品</a>
+              <span class="sku">规格 B</span><span>数量：1</span>
+            </article>
+            <p>共 1 件</p><p>普通配送 快递免邮</p><p>运费险：卖家赠送</p>
+            <p>共 1 件商品</p><p>实付款</p><p>￥</p><p>19.90</p>
+            __BTN__
+            <button onclick="recordAction('pay')">立即支付</button>
+            <section></section>
+            <script>
+            function done() {
+                recordAction('submit');
+                document.querySelector('section').innerText = '""" + RECEIPT + """';
+            }
+            </script>"""
+        variants = [
+            ("multiline-price", '<div class="btn--Q3S8InIj" onclick="done()"><span>提交订单</span><span>￥19.90</span></div>'),
+            ("spaced", '<div class="btn--a1" onclick="done()">提 交 订 单</div>'),
+            ("buy-now-order", '<div class="btn--a2" onclick="done()">立即下单</div>'),
+            ("submit-and-pay", '<div class="submit-btn--a3" onclick="done()">提交并付款</div>'),
+            ("input-value", '<input type="submit" value="提交订单" onclick="done()">'),
+            ("aria-label", '<div class="btn--a4" aria-label="提交订单" onclick="done()" style="width:80px;height:30px"></div>'),
+            ("order-page-pay-fallback", '<div class="btn--a5" onclick="done()">立即付款</div>'),
+        ]
+        for name, btn_html in variants:
+            with self.subTest(variant=name):
+                self.setUp()
+                self.routes[ORDER] = base.replace("__BTN__", btn_html)
+                status = self.drive(
+                    ("标签页读取商品", self.select),
+                    ("确认任务明细", self.authorize_default_address),
+                )
+                self.assertEqual(status, TaskStatus.SUCCEEDED, self.messages())
+                self.assertEqual(self.actions, self.submitted)
+
+    def test_submit_button_in_shadow_dom_and_same_origin_iframe(self):
+        shadow_order = """<!doctype html><meta charset=utf-8>
+            <h1>确认订单</h1><p>寄送至：测试街 1 号</p><p>收货人：甲 1****2</p>
+            <article>
+              <a href="https://item.taobao.com/item.htm?id=18&skuId=22">模拟商品</a>
+              <span class="sku">规格 B</span><span class="quantity">数量 1</span>
+            </article>
+            <p>共 1 件商品</p><p>运费 ￥3.00</p><p>实付款 ￥19.90</p>
+            <div id="submit-host"></div><section></section>
+            <script>
+            const shadow = document.querySelector('#submit-host').attachShadow({mode: 'open'});
+            shadow.innerHTML = '<div class="btn--sh" style="cursor:pointer">确认下单</div>';
+            shadow.querySelector('.btn--sh').onclick = () => {
+                recordAction('submit');
+                document.querySelector('section').innerText = '""" + RECEIPT + """';
+            };
+            </script>"""
+        self.routes[ORDER] = shadow_order
+        status = self.drive(
+            ("标签页读取商品", self.select),
+            ("确认任务明细", self.authorize_default_address),
+        )
+        self.assertEqual(status, TaskStatus.SUCCEEDED, self.messages())
+        self.assertEqual(self.actions, self.submitted)
+
+        self.setUp()
+        iframe_url = "https://buy.taobao.com/order/submit_bar.htm"
+        self.routes[iframe_url] = """<!doctype html><meta charset=utf-8>
+            <div class="btn--if" onclick="parent.submitFromFrame()">提交订单</div>"""
+        self.routes[ORDER] = """<!doctype html><meta charset=utf-8>
+            <h1>确认订单</h1><p>寄送至：测试街 1 号</p><p>收货人：甲 1****2</p>
+            <article>
+              <a href="https://item.taobao.com/item.htm?id=18&skuId=22">模拟商品</a>
+              <span class="sku">规格 B</span><span class="quantity">数量 1</span>
+            </article>
+            <p>共 1 件商品</p><p>运费 ￥3.00</p><p>实付款 ￥19.90</p>
+            <iframe src="https://buy.taobao.com/order/submit_bar.htm" width="200" height="60"></iframe>
+            <section></section>
+            <script>
+            window.submitFromFrame = () => {
+                recordAction('submit');
+                document.querySelector('section').innerText = '""" + RECEIPT + """';
+            };
+            </script>"""
+        status = self.drive(
+            ("标签页读取商品", self.select),
+            ("确认任务明细", self.authorize_default_address),
+        )
+        self.assertEqual(status, TaskStatus.SUCCEEDED, self.messages())
+        self.assertEqual(self.actions, self.submitted)
+
+    def test_cashier_modal_pay_button_strictly_blocked(self):
+        self.routes[ORDER] = """<!doctype html><meta charset=utf-8>
+            <h1>确认订单</h1><p>寄送至：测试街 1 号</p><p>收货人：甲 1****2</p>
+            <article>
+              <a href="https://item.taobao.com/item.htm?id=18&skuId=22">模拟商品</a>
+              <span class="sku">规格 B</span><span class="quantity">数量 1</span>
+            </article>
+            <p>共 1 件商品</p><p>运费 ￥3.00</p><p>实付款 ￥19.90</p>
+            <div role="dialog" class="cashier-modal">
+              <p>支付宝收银台 扫码支付</p>
+              <button onclick="recordAction('pay')">立即付款</button>
+            </div>"""
+        status = self.drive(
+            ("标签页读取商品", self.select),
+            ("确认任务明细", self.authorize_default_address),
+        )
+        self.assertEqual(status, TaskStatus.FAILED, self.messages())
+        self.assertIn("缺失项 提交订单文案", self.messages())
+        self.assertIn("收银台排除 是", self.messages())
+        self.assertEqual(self.actions, self.checkout)
+
+    def test_order_page_field_missing_reports_sanitized_diagnostic(self):
+        self.routes[ORDER] = self.routes[ORDER].replace("&skuId=22", "")
+        status = self.drive(
+            ("标签页读取商品", self.select),
+            ("确认任务明细", self.authorize_default_address),
+        )
+        self.assertEqual(status, TaskStatus.FAILED, self.messages())
+        self.assertIn("SKU 缺失", self.messages())
+        self.assertIn("商品 ID 正常", self.messages())
+        self.assertNotIn("模拟商品", self.messages())
+        self.assertEqual(self.actions, self.checkout)
+
+    def test_order_page_submit_div_triggers_hidden_form_request_submit(self):
+        self.routes[ORDER] = self.routes[ORDER].replace(
+            '<button id="submitOrder">提交订单</button>',
+            '<div class="btn--submit" onclick="triggerSubmit()">提交订单</div>'
+            '<form id="orderForm"><input type="hidden" name="x" value="1"></form>',
+        ).replace(
+            "document.querySelector('#submitOrder').onclick = () => {",
+            """document.querySelector('#orderForm').onsubmit = e => {
+                e.preventDefault();
+                recordAction('submit');
+                document.querySelector('section').innerText = '""" + RECEIPT + """';
+            };
+            window.triggerSubmit = () => setTimeout(() => document.querySelector('#orderForm').requestSubmit(), 10);
+            if (false) {""",
+        )
+        orig_pause = self.clock.pause
+
+        def pause_with_yield(checkout_self, seconds):
+            orig_pause(seconds)
+            checkout_self.page.wait_for_timeout(20)
+
+        with patch.object(ScheduledCheckout, "_pause", pause_with_yield):
+            status = self.drive(
+                ("标签页读取商品", self.select),
+                ("确认任务明细", self.authorize_default_address),
+            )
+        self.assertEqual(status, TaskStatus.SUCCEEDED, self.messages())
+        self.assertEqual(self.actions, self.submitted)
+
+    def test_order_page_missing_submit_reports_context_diagnostic(self):
+        self.routes[ORDER] = self.routes[ORDER].replace('<button id="submitOrder">提交订单</button>', "")
+        status = self.drive(
+            ("标签页读取商品", self.select),
+            ("确认任务明细", self.authorize_default_address),
+        )
+        self.assertEqual(status, TaskStatus.FAILED, self.messages())
+        self.assertIn("缺失项 提交订单文案", self.messages())
+        self.assertIn("提交按钮 缺失（来源 无，候选数 0，原因 未命中提交按钮选择器，同源框架 0，影子根 0，收银台排除 否）",
+                      self.messages())
+        self.assertEqual(self.actions, self.checkout)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
