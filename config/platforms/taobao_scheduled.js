@@ -5,9 +5,13 @@
     const buttons = 'button, a, [role=button], #J_Go, #submitOrder, input[type=submit], ' +
         '[class*="submitBtn" i], [class*="submitOrder" i], [class*="checkoutBtn" i], .go-btn';
     const product = 'a[href*="item.taobao.com"], a[href*="detail.tmall.com"]';
-    const specs = '[class*="sku" i], [class*="prop" i], [class*="spec" i]';
-    const quantities = 'input[type=number], input[class*="amount" i], input[class*="quantity" i], ' +
-        '[class*="quantity" i], [class*="itemAmount" i], [class*="item-amount" i]';
+    const titles = '[class*="itemTitle" i], [class*="item-title" i], [class*="productTitle" i]';
+    const specs = '[class*="sku" i], [class*="prop" i], [class*="spec" i], [class*="variant" i], ' +
+        '[aria-label="商品规格"], [aria-label="规格"]';
+    const amountGroup = '[class*="quantity" i], [class*="itemAmount" i], [class*="item-amount" i], ' +
+        '[class*="amountWrap" i], [aria-label="商品数量"], [aria-label="数量"]';
+    const quantities = `${amountGroup}, :is(${amountGroup}) input, input[type=number], ` +
+        'input[class*="amount" i], input[name="quantity" i], input[name="amount" i], [role="spinbutton"]';
     const label = el => compact(el.innerText || el.value || '');
     const shown = (root, selector) => [...root.querySelectorAll(selector)].filter(visible);
     const clean = text => text.trim().replace(/\s+/g, ' ');
@@ -17,34 +21,75 @@
     let submitter = null;
     let used = false;
 
-    function unique(values) {
-        const set = new Set(values);
-        return set.size === 1 ? values[0] : null;
-    }
-
     function links(row) {
         return shown(row, product).filter(el => el.protocol === 'https:' &&
-            ['item.taobao.com', 'detail.tmall.com'].includes(el.host));
+            !el.username && !el.password && ['item.taobao.com', 'detail.tmall.com'].includes(el.host));
+    }
+
+    // 只比较同一行的官方商品链接和具名属性。标识全程使用十进制字符串。
+    function identifier(row, anchors, name) {
+        const query = [];
+        for (const anchor of anchors) {
+            for (const [key, value] of new URL(anchor.href).searchParams) {
+                const lower = key.toLowerCase();
+                if ((name === 'item' && lower === 'id') || lower === name + 'id' || lower === name + '_id')
+                    query.push(value);
+            }
+        }
+        const attrs = [`data-${name}-id`, `data-${name}id`, `data-${name}_id`];
+        const nodes = [row, ...shown(row, attrs.map(key => `[${key}]`).join(','))];
+        const attributes = nodes.flatMap(node => attrs.filter(key => node.hasAttribute(key))
+            .map(key => node.getAttribute(key)));
+        const values = [...query, ...attributes];
+        const source = query.length && attributes.length ? 'both' : query.length ? 'link' : 'attribute';
+        return {values, source};
     }
 
     function readItem(row) {
         const anchors = links(row);
-        const params = anchors.map(a => new URL(a.href).searchParams);
-        const id = unique(params.flatMap(p => p.getAll('id')));
-        const sku = unique([
-            ...params.flatMap(p => [...p.getAll('skuId'), ...p.getAll('sku_id'), ...p.getAll('skuid')]),
-            ...[row, ...shown(row, '[data-sku-id], [data-skuid]')].flatMap(el => [el.dataset.skuId, el.dataset.skuid])
-        ].filter(v => v != null));
-        const title = unique(anchors.map(a => clean(a.innerText)).filter(Boolean));
-        const variants = shown(row, specs).filter(el => !row.contains(el.parentElement.closest(specs)));
-        const variant = variants.map(el => clean(el.innerText)).filter(Boolean).join(' ');
-        const amounts = shown(row, quantities).filter(el => !shown(el, quantities).length);
-        const qty = amounts.length === 1 && compact(amounts[0].value || amounts[0].innerText)
-            .replace(/^(?:数量[：:]?|[×xX])/, '');
-        if (!/^[1-9]\d*$/.test(id) || !/^[1-9]\d*$/.test(sku) || !title ||
-            !variant || !/^[1-9]\d*$/.test(qty) || !Number.isSafeInteger(Number(qty))) return null;
-        if (amounts[0].matches('input') && !amounts[0].validity.valid) return null;
-        return {id, sku, title, variant, quantity: Number(qty)};
+        const fields = {};
+        function field(name, values, source, valid, conflict = false, count = values.length) {
+            let state = 'ok';
+            if (!values.length) state = 'missing';
+            else if (conflict || new Set(values).size > 1) state = 'conflict';
+            else if (!valid) state = 'invalid';
+            fields[name] = {state, source, count};
+            return state === 'ok' ? values[0] : null;
+        }
+        const positive = value => /^[1-9]\d*$/.test(value);
+        const itemId = identifier(row, anchors, 'item');
+        const skuId = identifier(row, anchors, 'sku');
+        const id = field('id', itemId.values, itemId.source, anchors.length && positive(itemId.values[0]));
+        const sku = field('sku', skuId.values, skuId.source, positive(skuId.values[0]));
+        const linkText = anchors.map(a => clean(a.innerText)).filter(Boolean);
+        const rowText = shown(row, titles).map(el => clean(el.innerText)).filter(Boolean);
+        const titleSource = linkText.length && rowText.length ? 'link-text' : linkText.length ? 'link' : 'text';
+        const title = field('title', [...linkText, ...rowText], titleSource, true);
+
+        // 外层行本身也可能有 sku 类名，只在行内去掉重复嵌套的规格文本。
+        const parts = shown(row, specs).filter(el => !el.querySelector(`${boxes}, ${product}, ${quantities}`));
+        const variants = parts.filter(el => !parts.some(other => other !== el && other.contains(el)))
+            .map(el => clean(el.innerText)).filter(Boolean);
+        const dimensions = variants.map(value => value.match(/^([^：:]+)[：:]\s*\S/)?.[1].trim());
+        const ambiguous = variants.length > 1 &&
+            (dimensions.includes(undefined) || new Set(dimensions).size !== variants.length);
+        const variant = field('variant', variants.length ? [variants.join(' ')] : [], 'text',
+            !variants.some(value => /请选择规格|请选择属性|加载中/.test(value)), ambiguous, variants.length);
+
+        // 步进器的容器文本通常只有加减号，数量取自唯一可见的输入框或数量文本。
+        const nodes = shown(row, quantities).filter(el => !el.matches('button, a, [role=button], input[type=checkbox]'));
+        const amounts = nodes.filter(el => !nodes.some(other => other !== el && el.contains(other)));
+        const values = amounts.map(el => (el.matches('input') ? el.value : el.innerText)
+            .trim().replace(/^(?:数量[：:]?|[×xX])\s*/, ''));
+        const control = amounts[0];
+        const input = control?.matches('input');
+        const valid = positive(values[0]) && Number.isSafeInteger(Number(values[0])) &&
+            (!input || (['text', 'number', 'tel'].includes(control.type) && control.validity.valid));
+        const mismatch = nodes.some(el => el.hasAttribute('aria-valuenow') &&
+            el.getAttribute('aria-valuenow') !== values[0]);
+        const qty = field('quantity', values, input ? 'input' : 'text', valid, amounts.length > 1 || mismatch);
+        if (!id || !sku || !title || !variant || !qty) return {error: 'item', fields};
+        return {item: {id, sku, title, variant, quantity: Number(qty)}};
     }
 
     function readCart() {
@@ -60,8 +105,10 @@
             }
             const current = itemFor(box);
             if (current.unavailable) return {error: 'unavailable'};
-            const item = readItem(row);
-            if (!item) return {error: 'item'};
+            const parsed = readItem(row);
+            if (parsed.error) return parsed;
+            const item = parsed.item;
+            if (choices.get(box) === null) return {error: 'incomplete-at-click'};
             if (choices.get(box) !== JSON.stringify([current.key, item]))
                 return {error: 'reselect'};
             items.push(item);
@@ -84,8 +131,8 @@
             if (!row || row === document.body) return {error: '订单中存在无法核对的商品'};
             rows.add(row);
         }
-        const items = [...rows].map(readItem);
-        if (!items.length || items.includes(null)) return {error: '订单商品 ID、SKU、规格或数量不明确'};
+        const items = [...rows].map(row => readItem(row).item);
+        if (!items.length || items.includes(undefined)) return {error: '订单商品 ID、SKU、规格或数量不明确'};
         const text = compact(document.body.innerText);
         const counts = [...text.matchAll(/共(?:计)?(\d+)件(?:商品|宝贝)?/g)];
         if (counts.length !== 1 || Number(counts[0][1]) !== items.reduce((sum, item) => sum + item.quantity, 0))
@@ -132,7 +179,7 @@
     window.secKillScheduled = (token, expected, ttl) => {
         if (token !== key || used) return null;
         const view = inspect();
-        if (view.error) return expected ? null : {error: view.error};
+        if (view.error) return expected ? null : view;
         if (!expected) {
             // 只有完整核对成功后才锁定选择，读取失败时允许本人重新勾选。
             if (cart) frozen = true;
@@ -149,9 +196,10 @@
             if (frozen) selectionChanged = true;
             const selecting = box.matches('input') ? box.checked : box.getAttribute('aria-checked') === 'false';
             const current = itemFor(box);
-            if (selecting && current && !current.unavailable)
-                choices.set(box, JSON.stringify([current.key, readItem(rowFor(box))]));
-            else choices.delete(box);
+            if (selecting && current && !current.unavailable) {
+                const {item} = readItem(rowFor(box));
+                choices.set(box, item ? JSON.stringify([current.key, item]) : null);
+            } else choices.delete(box);
             return;
         }
         const button = event.target.closest(buttons) || event.target;

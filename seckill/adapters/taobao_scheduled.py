@@ -21,13 +21,39 @@ _CART_ERRORS = {
     "unselected": "尚未勾选商品，请在购物车逐行勾选",
     "unknown-row": "存在无法核对的选中项，请取消预选并逐行勾选",
     "unavailable": "所选商品已失效或库存不足，请取消勾选",
-    "item": "无法唯一识别商品 ID、SKU、规格或数量，请检查商品行是否完整",
+    "item": "商品行信息不完整或有歧义",
+    "incomplete-at-click": "勾选时商品信息尚未就绪，请等页面加载完成后取消勾选并重新勾选",
     "reselect": "请先取消预选，设置数量后逐行勾选，勿点全选",
     "count": "已选行数与官网汇总不符或汇总缺失，请检查其他已选商品",
     "checkout": "结算按钮缺失、不可用或有歧义，请检查购物车",
     "duplicate": "同一 SKU 存在重复商品行，请只保留一行勾选",
     "changed": "核对后选择已变化",
 }
+
+
+def _field_diagnostic(fields: Any) -> str:
+    """只显示预定义的字段状态、来源和候选数，不回显页面内容。"""
+    names = {"id": "商品 ID", "sku": "SKU", "title": "标题", "variant": "规格", "quantity": "数量"}
+    states = {"ok": "正常", "missing": "缺失", "conflict": "冲突", "invalid": "无效"}
+    sources = {
+        "link": "链接", "attribute": "行属性", "both": "链接和行属性",
+        "input": "输入框", "text": "文本", "link-text": "链接和文本",
+    }
+    if not isinstance(fields, dict):
+        return ""
+    details = []
+    for key, name in names.items():
+        field = fields.get(key)
+        if not isinstance(field, dict):
+            return ""
+        state, source, count = field.get("state"), field.get("source"), field.get("count")
+        if not isinstance(state, str) or state not in states or not isinstance(source, str) or source not in sources:
+            return ""
+        if type(count) is not int or count < 0:
+            return ""
+        origin = f"（{sources[source]} {count if count < 10 else '10+'}）" if count else ""
+        details.append(f"{name} {states[state]}{origin}")
+    return "。本机诊断（首个异常行）" + "，".join(details)
 
 
 class _Halt(Exception):
@@ -121,6 +147,8 @@ class ScheduledCheckout(_CartCheckout):
             code = data.get("error") if isinstance(data, dict) else None
             if cart:
                 message = _CART_ERRORS.get(code) if isinstance(code, str) else None
+                if code == "item":
+                    message += _field_diagnostic(data.get("fields"))
                 raise _CartReadError(message or "购物车页面发生变化，请等待页面加载完成")
             raise _Halt(code or "页面状态异常")
         return data

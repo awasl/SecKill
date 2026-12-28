@@ -31,7 +31,16 @@
             if (controls(row).length !== 1) return null;
             const link = [...row.querySelectorAll('a[href]')].find(a =>
                 ['item.taobao.com', 'detail.tmall.com'].includes(a.hostname));
-            if (link && visible(row)) return row;
+            if (!link || !visible(row)) continue;
+            // 勾选框和商品链接可能同在标题区，规格和数量在同一商品行的其他列。
+            if (installScheduled) {
+                const boundary = row.closest('article, li, tr, [role="row"], [data-item-id], [data-itemid], ' +
+                    '[class~="cart-item" i], [class~="cartItem" i], [class^="cartItem-" i], ' +
+                    '[class~="itemRow" i], [class^="itemRow-" i], [class^="itemWrapper-" i]');
+                if (boundary && boundary !== document.body && visible(boundary) &&
+                    controls(boundary).length === 1) return boundary;
+            }
+            return row;
         }
         return null;
     }
