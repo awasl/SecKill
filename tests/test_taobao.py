@@ -1,7 +1,9 @@
 """淘宝离线回归。全新上下文断网，路由只返回合成页面，手势仅作用于夹具。"""
 from __future__ import annotations
 
+import tempfile
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -10,10 +12,11 @@ from playwright.sync_api import sync_playwright
 
 from main import build_parser
 from seckill.adapters.registry import detect, load_adapters
+from seckill.adapters.taobao_scheduled import ScheduledCheckout
 from seckill.cli import run_cli
 from seckill.core.clock import Clock
 from seckill.core.events import EventBus, EventKind
-from seckill.core.models import SeckillTask, TaskStatus
+from seckill.core.models import BEIJING, SeckillTask, TaskStatus, parse_limit
 from seckill.core.scheduler import SeckillScheduler
 from seckill.utils.paths import resource_dir
 
@@ -66,8 +69,43 @@ class EntryTest(unittest.TestCase):
         scheduler.return_value.status = TaskStatus.SUCCEEDED
         self.assertEqual(cli(), 0)
 
+    def test_limit_in_exact_cents(self):
+        self.assertEqual(parse_limit("0.01"), 1)
+        self.assertEqual(parse_limit("999.9"), 99990)
+        for value in ("", "-1", "0.00", "1e3", "NaN", "10.000", "9.99元", "2,000"):
+            with self.assertRaises(ValueError, msg=value):
+                parse_limit(value)
 
-class CartTest(unittest.TestCase):
+    @patch("seckill.cli.signal.signal")
+    @patch("seckill.cli.SessionManager")
+    @patch("seckill.cli.SeckillScheduler")
+    def test_scheduled_cli(self, scheduler, session, signal):
+        def cli(*options):
+            args = build_parser().parse_args(["--cli", "--platform", "taobao", *options])
+            return run_cli(args, self.adapters, self.bus, SimulatedClock())
+
+        opts = ("--time", "2026-12-28 20:00:00", "--max-total", "9.95")
+        for invalid in (("--dry-run",), ("--auto-submit", "--max-total", "9.95"),
+                        ("--auto-submit", "--time", opts[1]), opts,
+                        ("--time", "2026-12-28 19:59:40", "--dry-run", "--max-total", "1"),
+                        ("--auto-submit", *opts, "--url", "https://item.taobao.com/item.htm?id=18")):
+            self.assertEqual(cli(*invalid), 2)
+        scheduler.assert_not_called()
+        scheduler.return_value.is_alive.return_value = False
+        scheduler.return_value.status = TaskStatus.REHEARSED
+        self.assertEqual(cli("--dry-run", *opts), 0)
+        task = scheduler.call_args.kwargs["task"]
+        self.assertEqual(task.taobao_mode, "dry-run")
+        self.assertEqual(task.limit_cents, 995)
+        self.assertEqual(task.target_time, datetime(2026, 12, 28, 20, tzinfo=BEIJING))
+        self.assertFalse(task.prefer_api)
+        self.assertEqual(task.max_attempts, 1)
+        scheduler.return_value.status = TaskStatus.CANCELLED
+        self.assertEqual(cli("--auto-submit", *opts), 130)
+        self.assertEqual(scheduler.call_args.kwargs["task"].taobao_mode, "auto")
+
+
+class CartFixture(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         pw = sync_playwright().start()
@@ -103,7 +141,9 @@ class CartTest(unittest.TestCase):
         """用调度器真实入口，按提示执行测试用户手势。测试不启动持久化浏览器。"""
         pending = list(steps)
         session = Mock(page=self.page)
-        scheduler = SeckillScheduler(self.task, self.adapter, SimpleNamespace(dir=None), self.bus, Clock())
+        scheduler = SeckillScheduler(self.task, self.adapter, SimpleNamespace(dir=None), self.bus,
+                                     getattr(self, "clock", Clock()))
+        self.scheduler = scheduler
         errors = []
 
         def user(event):
@@ -127,8 +167,11 @@ class CartTest(unittest.TestCase):
         self.assertFalse(pending, self.messages())
         self.assertNotIn("规格 B", self.messages())
         self.assertNotIn("1234567890", self.messages())
+        self.assertNotIn("测试街", self.messages())
         return scheduler.status
 
+
+class CartTest(CartFixture):
     @staticmethod
     def select(page):
         page.check("#second")
@@ -302,6 +345,314 @@ class CartTest(unittest.TestCase):
         self.assertIn("安全验证", self.messages())
         self.assertNotIn(EventKind.SESSION, [event.kind for event in self.events])
         self.assertFalse(self.actions)
+
+
+class SimulatedClock:
+    def __init__(self):
+        self.elapsed = 0
+        self.jump = 0
+        self.start = datetime(2026, 12, 28, 19, 59, 40, tzinfo=BEIJING)
+
+    def seconds_until(self, target):
+        return (target - self.start).total_seconds() - self.elapsed - self.jump
+
+    def pause(self, seconds):
+        self.elapsed += seconds
+
+
+class ScheduledCartTest(CartFixture):
+    def setUp(self):
+        super().setUp()
+        self.clock = SimulatedClock()
+        self.task.taobao_mode = "auto"
+        self.task.limit_cents = 1990
+        self.task.target_time = self.clock.start + timedelta(seconds=20)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = Path(folder.name)
+        self.enterContext(patch("seckill.adapters.taobao_scheduled.data_dir", return_value=self.home))
+        self.enterContext(patch("seckill.adapters.taobao_scheduled.monotonic", lambda: self.clock.elapsed))
+        self.enterContext(patch.object(ScheduledCheckout, "_pause", self.clock.pause))
+        self.routes[CART] = self.routes[CART].replace(
+            '<span>规格 A', '<span class="sku">规格 A'
+        ).replace('<span>规格 B', '<span class="sku">规格 B').replace(
+            'id=18"', 'id=18&skuId=21"', 1
+        ).replace('id=18"', 'id=18&skuId=22"')
+        self.routes[ORDER] = REVIEW.replace('<p>模拟商品 规格 B 数量 1</p>', """
+            <article>
+              <a href="https://item.taobao.com/item.htm?id=18&skuId=22">模拟商品</a>
+              <span class="sku">规格 B</span><span class="quantity">数量 1</span>
+            </article>
+            <p>共 1 件商品</p><p>运费 ￥3.00</p>
+            <p>寄送至：测试街 1 号</p><p>收货人：甲 1****2</p>
+        """).replace("window.result || ''", "window.result || '" + RECEIPT + "'")
+        self.checkout = [("checkout", [False, True])]
+        self.submitted = self.checkout + [("submit",)]
+
+    def select(self, panel):
+        self.page.check("#second")
+        panel.click("#read")
+
+    def authorize(self, panel):
+        summary = panel.inner_text("#summary")
+        self.assertIn("19.90", summary)
+        self.assertIn("北京时间 2026-12-28 20:00:00", summary)
+        self.assertIn("SKU 22", summary)
+        self.assertIn("规格 B", summary)
+        panel.fill("#address", "测试街 1 号")
+        panel.fill("#recipient", "甲 1****2")
+        panel.click("#confirm")
+
+    def scheduled(self, *later):
+        return self.drive(("标签页读取商品", self.select), ("确认任务明细", self.authorize), *later)
+
+    def test_auto_waits_beyond_prepare_timeout_and_submits_once(self):
+        def at_target(panel):
+            self.assertEqual(self.clock.elapsed, 20)
+            self.assertFalse(self.actions)
+
+        self.assertEqual(self.scheduled(("正在复核购物车", at_target)), TaskStatus.SUCCEEDED, self.messages())
+        self.page.click("#submitOrder")
+        self.assertEqual(self.actions, self.submitted)
+        marker, = (self.home / "taobao-once").iterdir()
+        self.assertEqual(marker.read_bytes(), b"")
+
+    def test_dry_run(self):
+        self.task.taobao_mode = "dry-run"
+        self.assertEqual(self.scheduled(), TaskStatus.REHEARSED, self.messages())
+        self.page.click("#submitOrder")
+        self.assertEqual(self.actions, self.checkout)
+        self.assertFalse(list(self.home.iterdir()))
+
+    def test_two_skus_quantity_and_popup(self):
+        self.routes[CART] = self.routes[CART].replace("if (window.popup)", "if (true)")
+        review = self.routes[ORDER]
+        self.routes[ORDER] = review.replace("<article>", """
+            <article>
+              <a href="https://item.taobao.com/item.htm?id=18&skuId=21">模拟商品</a>
+              <span class="sku">规格 A</span><span class="quantity">数量 2</span>
+            </article><article>""").replace("共 1 件商品", "共 3 件商品")
+
+        def choose(panel):
+            self.page.locator("input[type=number]").first.fill("2")
+            self.page.check("#first")
+            self.select(panel)
+
+        def confirm(panel):
+            self.assertIn("规格 A × 2", panel.inner_text("#summary"))
+            self.authorize(panel)
+
+        status = self.drive(("标签页读取商品", choose), ("确认任务明细", confirm))
+        self.assertEqual(status, TaskStatus.SUCCEEDED, self.messages())
+        self.assertEqual(self.actions, [("checkout", [True, True]), ("submit",)])
+
+    def test_no_authorization_or_manual_checkout(self):
+        def choose(panel):
+            self.page.check("#second")
+            self.page.click("#checkout")
+            panel.click("#read")
+
+        def skip(panel):
+            panel.click("#confirm")
+            panel.evaluate("get('confirm').click()")
+
+        status = self.drive(("标签页读取商品", choose), ("确认任务明细", skip))
+        self.assertEqual(status, TaskStatus.FAILED)
+        self.assertIn("超时", self.messages())
+        self.assertFalse(self.actions)
+
+    def test_select_all_is_refused(self):
+        def choose(panel):
+            self.page.check("#all")
+            panel.click("#read")
+
+        self.assertEqual(self.drive(("标签页读取商品", choose)), TaskStatus.FAILED)
+        self.assertFalse(self.actions)
+
+    def test_preselected_is_refused(self):
+        self.routes[CART] = self.routes[CART].replace('id="second"', 'id="second" checked')
+        self.assertEqual(self.drive(("标签页读取商品", lambda p: p.click("#read"))), TaskStatus.FAILED)
+        self.assertFalse(self.actions)
+
+    def test_cancel_countdown(self):
+        self.assertEqual(self.scheduled(("已授权", lambda p: p.click("#cancel"))), TaskStatus.CANCELLED)
+        self.assertFalse(self.actions)
+        self.assertFalse(list(self.home.iterdir()))
+
+    def test_cancel_at_deadline(self):
+        self.assertEqual(self.scheduled(("正在复核购物车", lambda p: self.scheduler.stop())), TaskStatus.CANCELLED)
+        self.assertFalse(self.actions)
+
+    def test_target_reached_during_preparation(self):
+        def too_late(panel):
+            self.authorize(panel)
+            self.clock.pause(20)
+
+        self.assertEqual(self.drive(("标签页读取商品", self.select), ("确认任务明细", too_late)), TaskStatus.FAILED)
+        self.assertFalse(self.actions)
+
+    def test_past_time_refused_before_browser_launch(self):
+        self.task.target_time = self.clock.start - timedelta(seconds=1)
+        scheduler = SeckillScheduler(self.task, self.adapter, Mock(), self.bus, self.clock)
+        with patch("seckill.core.scheduler.BrowserSession") as browser:
+            scheduler.run()
+        browser.assert_not_called()
+        self.assertEqual(scheduler.status, TaskStatus.FAILED)
+        self.assertIn("北京时间已过", self.messages())
+
+    def test_clock_rollback(self):
+        self.assertEqual(self.scheduled(("已授权", lambda p: setattr(self.clock, "jump", -10))), TaskStatus.FAILED)
+        self.assertIn("系统时间", self.messages())
+        self.assertFalse(self.actions)
+
+    def test_clock_jumps_forward(self):
+        self.assertEqual(self.scheduled(("已授权", lambda p: setattr(self.clock, "jump", 20))), TaskStatus.FAILED)
+        self.assertIn("系统时间", self.messages())
+        self.assertFalse(self.actions)
+
+    def test_sleep_past_target(self):
+        self.assertEqual(self.scheduled(("已授权", lambda p: self.clock.pause(25))), TaskStatus.FAILED)
+        self.assertIn("错过", self.messages())
+        self.assertFalse(self.actions)
+
+    def test_selection_changed_and_restored(self):
+        def reselect(panel):
+            self.page.uncheck("#second")
+            self.page.check("#second")
+
+        self.assertEqual(self.scheduled(("已授权", reselect)), TaskStatus.FAILED)
+        self.assertFalse(self.actions)
+
+    def test_quantity_changed(self):
+        change = lambda p: self.page.locator("input[type=number]").last.fill("2")
+        self.assertEqual(self.scheduled(("已授权", change)), TaskStatus.FAILED)
+        self.assertFalse(self.actions)
+
+    def test_sold_out_at_target(self):
+        change = lambda p: self.page.locator("main span").last.evaluate("el => el.innerText = '已售罄'")
+        self.assertEqual(self.scheduled(("正在复核购物车", change)), TaskStatus.FAILED)
+        self.assertIn("库存不足", self.messages())
+        self.assertFalse(self.actions)
+
+    def test_challenge(self):
+        change = lambda p: self.page.evaluate("document.body.prepend('请完成验证')")
+        self.assertEqual(self.scheduled(("已授权", change)), TaskStatus.FAILED)
+        self.assertIn("验证", self.messages())
+        self.assertFalse(self.actions)
+
+    def test_restart_cannot_reuse_slot(self):
+        marker = self.home / "taobao-once" / str(int(self.task.target_time.timestamp()))
+        marker.parent.mkdir()
+        marker.touch()
+        self.assertEqual(self.scheduled(), TaskStatus.FAILED)
+        self.assertIn("已执行过一次", self.messages())
+        self.assertFalse(self.actions)
+
+    def test_marker_failure(self):
+        with patch("seckill.adapters.taobao_scheduled.data_dir", side_effect=PermissionError):
+            self.assertEqual(self.scheduled(), TaskStatus.FAILED)
+        self.assertIn("无法记录", self.messages())
+        self.assertFalse(self.actions)
+
+    def reject_review(self, old, new):
+        self.assertIn(old, self.routes[ORDER])
+        self.routes[ORDER] = self.routes[ORDER].replace(old, new)
+        self.assertEqual(self.scheduled(), TaskStatus.FAILED, self.messages())
+        self.assertEqual(self.actions, self.checkout)
+
+    def test_expired_login(self):
+        self.reject_review("确认订单", "确认订单 请重新登录")
+        self.assertIn("登录已失效", self.messages())
+
+    def test_stock_on_confirmation_page(self):
+        self.reject_review("确认订单", "确认订单 库存不足")
+
+    def test_different_sku_same_title(self):
+        self.reject_review("skuId=22", "skuId=21")
+
+    def test_missing_sku(self):
+        self.reject_review("&skuId=22", "")
+
+    def test_changed_variant(self):
+        self.reject_review("规格 B", "规格 A")
+
+    def test_changed_quantity(self):
+        self.reject_review("数量 1", "数量 2")
+
+    def test_extra_item(self):
+        self.reject_review("共 1 件商品", "共 2 件商品")
+
+    def test_changed_address(self):
+        self.reject_review("测试街 1 号", "测试街 2 号")
+
+    def test_missing_recipient(self):
+        self.reject_review("收货人：甲 1****2", "")
+
+    def test_missing_shipping(self):
+        self.reject_review("运费 ￥3.00", "")
+
+    def test_unknown_shipping(self):
+        self.reject_review("运费 ￥3.00", "运费待定")
+
+    def test_max_exceeded_by_one_cent(self):
+        self.reject_review("￥19.90", "￥19.91")
+        self.assertIn("超过上限", self.messages())
+
+    def test_ambiguous_total(self):
+        self.reject_review("￥19.90", "￥19.90</p><p>实付金额 ￥19.80")
+
+    def test_invalid_total(self):
+        self.reject_review("￥19.90", "￥19.9e3")
+
+    def test_zero_total(self):
+        self.reject_review("￥19.90", "￥0.00")
+
+    def test_ambiguous_submit(self):
+        self.reject_review("<section>", "<button>提交订单</button><section>")
+
+    def test_ambiguous_action_label(self):
+        self.reject_review("提交订单</button>", "确认提交</button>")
+
+    def test_reject_old_receipt_before_submission(self):
+        self.reject_review("<section></section>", "<section>" + RECEIPT + "</section>")
+
+    def test_change_during_final_check(self):
+        def change(panel):
+            self.page.evaluate("document.body.innerHTML = document.body.innerHTML.replace('19.90','19.80')")
+
+        self.assertEqual(self.scheduled(("初核通过", change)), TaskStatus.FAILED)
+        self.assertEqual(self.actions, self.checkout)
+
+    def test_price_changed_on_mouse_down(self):
+        self.reject_review('id="submitOrder"', """id="submitOrder"
+            onmousedown="this.previousElementSibling.innerText = '实付款 ￥99.00'" """)
+
+    def test_shipping_changed_on_mouse_down(self):
+        self.reject_review('id="submitOrder"', """id="submitOrder"
+            onmousedown="document.querySelector('p:nth-of-type(2)').innerText = '运费 ￥6.00'" """)
+
+    def test_dry_run_also_checks_limit(self):
+        self.task.taobao_mode = "dry-run"
+        self.reject_review("￥19.90", "￥20.00")
+        self.assertNotIn("演练通过", self.messages())
+
+    def test_checkout_timeout(self):
+        self.routes[ORDER] = "<p>加载中</p>"
+        self.assertEqual(self.scheduled(), TaskStatus.FAILED)
+        self.assertEqual(self.actions, self.checkout)
+        self.assertIn("超时", self.messages())
+
+    def test_no_receipt_never_retries(self):
+        self.routes[ORDER] = self.routes[ORDER].replace(RECEIPT, "订单提交成功")
+        self.assertEqual(self.scheduled(), TaskStatus.FAILED)
+        self.assertIn("勿重复提交", self.messages())
+        self.assertEqual(self.actions, self.submitted)
+        self.assertEqual(len(list((self.home / "taobao-once").iterdir())), 1)
+
+    def test_cancel_after_submit_is_uncertain(self):
+        self.assertEqual(self.scheduled(("已尝试提交", lambda p: self.scheduler.stop())), TaskStatus.FAILED)
+        self.assertIn("勿重复提交", self.messages())
+        self.assertEqual(self.actions, self.submitted)
 
 
 if __name__ == "__main__":
