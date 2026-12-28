@@ -474,6 +474,150 @@ class ScheduledCartTest(CartFixture):
         self.assertEqual(self.drive(("标签页读取商品", lambda p: p.click("#read"))), TaskStatus.FAILED)
         self.assertFalse(self.actions)
 
+    def assert_retryable(self, panel, reason):
+        self.assertEqual(self.context.pages, [self.page, panel])
+        self.assertIn(reason, panel.inner_text("#hint"))
+        self.assertTrue(panel.is_enabled("#read"))
+        self.assertTrue(panel.is_hidden("#confirm"))
+        self.assertEqual(panel.inner_text("#summary"), "")
+        self.assertFalse(self.actions)
+
+    def test_read_again_only_shows_review_until_authorized(self):
+        def retry(panel):
+            self.assert_retryable(panel, "尚未勾选")
+            self.select(panel)
+
+        def stop(panel):
+            self.assertIn("SKU 22", panel.inner_text("#summary"))
+            self.assertTrue(panel.is_hidden("#read"))
+            self.assertEqual(panel.input_value("#recipient"), "")
+            self.assertEqual(panel.input_value("#address"), "")
+            panel.click("#cancel")
+
+        status = self.drive(("标签页读取商品", lambda p: p.click("#read")),
+                            ("读取失败", retry), ("确认任务明细", stop))
+        self.assertEqual(status, TaskStatus.CANCELLED)
+        self.assertFalse(self.actions)
+        self.assertFalse(list(self.home.iterdir()))
+
+    def test_read_errors_do_not_retry_automatically_or_extend_deadline(self):
+        self.routes[CART] = self.routes[CART].replace("&skuId=22", "")
+
+        def retry(panel):
+            self.assert_retryable(panel, "SKU")
+            self.assertIn("剩余 5 秒", panel.inner_text("#expiry"))
+            self.clock.pause(2)
+            panel.click("#read")
+
+        status = self.drive(("标签页读取商品", self.select), ("读取失败", retry),
+                            ("读取失败", lambda p: self.assert_retryable(p, "SKU")))
+        self.assertEqual(status, TaskStatus.FAILED)
+        self.assertEqual(self.messages().count("读取失败"), 2)
+        self.assertIn("授权超时", self.messages())
+        self.assertEqual(self.clock.elapsed, 5)
+        self.assertFalse(self.actions)
+
+    def test_duplicate_sku_does_not_freeze_invalid_selection(self):
+        self.routes[CART] = self.routes[CART].replace("skuId=21", "skuId=22")
+        self.task.taobao_mode = "dry-run"
+
+        def choose(panel):
+            self.page.check("#first")
+            self.select(panel)
+
+        def retry(panel):
+            self.assert_retryable(panel, "重复商品行")
+            self.page.uncheck("#first")
+            panel.click("#read")
+
+        status = self.drive(("标签页读取商品", choose), ("读取失败", retry),
+                            ("确认任务明细", self.authorize))
+        self.assertEqual(status, TaskStatus.REHEARSED)
+        self.assertEqual(self.actions, self.checkout)
+
+    def test_read_script_error_and_count_mismatch_can_be_corrected(self):
+        def choose(panel):
+            self.page.evaluate("""() => {
+                const read = window.secKillScheduled;
+                window.secKillScheduled = () => {
+                    window.secKillScheduled = read;
+                    throw new Error('fixture-private');
+                };
+            }""")
+            self.select(panel)
+
+        def mismatch(panel):
+            self.assert_retryable(panel, "暂时无法读取")
+            self.assertNotIn("fixture-private", panel.inner_text("#hint"))
+            self.page.evaluate("document.querySelector('output').innerText = '已选商品 2 件'")
+            panel.click("#read")
+
+        def retry(panel):
+            self.assert_retryable(panel, "官网汇总")
+            self.page.uncheck("#second")
+            self.select(panel)
+
+        status = self.drive(("标签页读取商品", choose), ("读取失败", mismatch), ("读取失败", retry),
+                            ("确认任务明细", lambda p: p.click("#cancel")))
+        self.assertEqual(status, TaskStatus.CANCELLED)
+        self.assertNotIn("fixture-private", self.messages())
+        self.assertFalse(self.actions)
+
+    def test_read_retry_stops_on_expired_login(self):
+        def expire(panel):
+            self.page.evaluate("document.body.prepend('请重新登录')")
+            panel.click("#read")
+
+        status = self.drive(("标签页读取商品", lambda p: p.click("#read")), ("读取失败", expire))
+        self.assertEqual(status, TaskStatus.FAILED)
+        self.assertIn("登录已失效", self.messages())
+        self.assertEqual(self.messages().count("读取失败"), 1)
+        self.assertFalse(self.actions)
+
+    def test_read_retry_stops_at_target_after_page_change(self):
+        self.task.target_time = self.clock.start + timedelta(seconds=2)
+
+        def loading(panel):
+            self.page.evaluate("document.querySelector('main').hidden = true")
+            panel.click("#read")
+
+        def retry(panel):
+            self.assert_retryable(panel, "加载完整")
+            self.assertIn("剩余 2 秒", panel.inner_text("#expiry"))
+            self.page.evaluate("document.querySelector('main').hidden = false")
+            self.select(panel)
+            self.clock.pause(2)
+
+        status = self.drive(("标签页读取商品", loading), ("读取失败", retry))
+        self.assertEqual(status, TaskStatus.FAILED)
+        self.assertIn("已过目标时间", self.messages())
+        self.assertNotIn("确认任务明细", self.messages())
+        self.assertFalse(self.actions)
+
+    def test_cancel_during_failed_read_is_final(self):
+        snapshot = ScheduledCheckout._snapshot
+
+        def cancel_on_read(checkout):
+            checkout.panel.click("#cancel")
+            return snapshot(checkout)
+
+        with patch.object(ScheduledCheckout, "_snapshot", cancel_on_read):
+            status = self.drive(("标签页读取商品", lambda p: p.click("#read")))
+        self.assertEqual(status, TaskStatus.CANCELLED)
+        self.assertNotIn("读取失败", self.messages())
+        self.assertFalse(self.actions)
+
+    def test_close_panel_after_read_error(self):
+        status = self.drive(("标签页读取商品", lambda p: p.click("#read")), ("读取失败", lambda p: p.close()))
+        self.assertEqual(status, TaskStatus.CANCELLED)
+        self.assertFalse(self.actions)
+
+    def test_close_cart_after_read_error(self):
+        status = self.drive(("标签页读取商品", lambda p: p.click("#read")),
+                            ("读取失败", lambda p: self.page.close()))
+        self.assertEqual(status, TaskStatus.CANCELLED)
+        self.assertFalse(self.actions)
+
     def test_cancel_countdown(self):
         self.assertEqual(self.scheduled(("已授权", lambda p: p.click("#cancel"))), TaskStatus.CANCELLED)
         self.assertFalse(self.actions)
