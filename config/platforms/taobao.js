@@ -9,14 +9,16 @@
     const compact = text => text.replace(/\s/g, '');
     const checkout = /^(?:去)?结算(?:[（(]\d+[）)])?$/;
     const submit = /^(?:提交订单|确认提交订单|确认提交)$/;
-    const receipt = /订单提交成功|下单成功|订单创建成功/;
+    const receipt = /^(?:订单提交成功|下单成功|订单创建成功)[！!。]?(?:订单(?:编号|号)[：:]?\d{8,})?$/;
     const orderNumber = /订单(?:编号|号)[：:]?\d{8,}/;
+    const total = /(?:(?:实付款|应付金额|实付金额|需付款)[：:]?[¥￥]?|合计[：:]?[¥￥])\d[\d,]*(?:\.\d+)?/g;
     const unavailable = /已售罄|已售完|库存不足|无货|缺货|已下架|已失效|无法购买|不可购买|暂不支持配送/;
     const boxes = 'input[type=checkbox], [role=checkbox]';
     const choices = new WeakMap();
     let phase = '';
     let checkedOut = false;
     let submitted = false;
+    let reviewedAmount = '';
 
     function controls(root) {
         return [...root.querySelectorAll(boxes)].filter(el => !el.querySelector(boxes));
@@ -70,8 +72,12 @@
             [...document.querySelectorAll('iframe[src*="login.taobao.com"],input[type=password]')].some(visible))
             return 'login';
         if (phase === 'result' && /订单提交失败|下单失败|订单创建失败/.test(text)) return 'failed';
-        if (receipt.test(text) && orderNumber.test(text)) {
-            return phase === 'result' && location.host !== 'cart.taobao.com' ? 'receipt' : 'unknown';
+        if (orderNumber.test(text)) {
+            // 只认本次提交之后出现的回执，不从帮助文案或历史列表推断成功。
+            const confirmation = document.body.innerText.split('\n').some(line => receipt.test(compact(line)));
+            if (phase === 'result' && confirmation && location.host !== 'cart.taobao.com' &&
+                !/历史订单|订单列表|全部订单/.test(text)) return 'receipt';
+            return 'unknown';
         }
         if (location.host === 'cart.taobao.com') {
             if (checkedOut && !text.includes('提交订单')) return 'loading';
@@ -84,11 +90,12 @@
             }
         }
         if (unavailable.test(text)) return 'stock';
-        if (/确认订单|核对订单|确认收货地址|确认订单信息/.test(text) &&
-            /商品信息|商品明细|商品清单|数量|规格/.test(text) &&
-            /(?:实付款|应付金额|实付金额|合计|需付款)[：:]?[¥￥]?\d/.test(text) &&
-            /提交订单|确认提交/.test(text)) return 'review';
-        return 'unknown';
+        const amount = text.match(total)?.join('|');
+        if (!amount || !/确认订单|核对订单|确认收货地址/.test(text) ||
+            !/商品信息|商品明细|商品清单|数量|规格/.test(text) ||
+            !/提交订单|确认提交/.test(text)) return 'unknown';
+        if (!reviewedAmount) reviewedAmount = amount;
+        return reviewedAmount === amount ? 'review' : 'changed';
     }
 
     window.secKillStatus = current => {
@@ -120,11 +127,17 @@
             else error = selectionError();
         } else if (submit.test(label) || button.id === 'submitOrder') {
             action = 'submit';
-            if (submitted || !submit.test(label) || phase !== 'review' || status() !== 'review') error = 'invalid';
+            const state = status();
+            if (state === 'changed') {
+                reviewedAmount = '';
+                error = 'changed';
+            } else if (submitted || !submit.test(label) || phase !== 'review' || state !== 'review') {
+                error = 'invalid';
+            }
         } else {
             return;
         }
-        if (!event.isTrusted || disabled(button) || !visible(button)) error = 'invalid';
+        if (!event.isTrusted || event.detail > 1 || disabled(button) || !visible(button)) error = 'invalid';
         if (error) {
             event.preventDefault();
             event.stopImmediatePropagation();

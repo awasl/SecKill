@@ -235,6 +235,29 @@ class CartTest(unittest.TestCase):
         self.assertIn("页面提示异常", self.messages())
         self.assertEqual(self.actions, [("checkout", [False, True]), ("submit",)])
 
+    def test_price_change_requires_new_confirmation(self):
+        def review(page):
+            page.locator("p").last.evaluate("el => el.innerText = '实付款 ￥21.00'")
+            page.dblclick("#submitOrder")
+            self.assertEqual(self.actions, [("checkout", [False, True])])
+            self.submit(page)
+
+        status = self.drive(("逐行勾选后", self.select), ("收货地址", review))
+        self.assertIn("已拦截提交", self.messages())
+        self.assertEqual(status, TaskStatus.SUCCEEDED)
+        self.assertEqual(self.actions, [("checkout", [False, True]), ("submit",)])
+
+    def test_help_or_history_is_not_a_receipt(self):
+        self.task.timeout_seconds = 2
+
+        def history(page):
+            page.evaluate("window.result = '帮助：下单成功后如何修改订单号？\\n历史订单\\n订单号：1234567890'")
+            page.click("#submitOrder")
+
+        status = self.drive(("逐行勾选后", self.select), ("收货地址", history))
+        self.assertEqual(status, TaskStatus.FAILED)
+        self.assertIn("下单结果未确认", self.messages())
+
     def test_unknown_layout(self):
         self.task.timeout_seconds = 1
         self.routes[CART] = "<p>购物车</p><button>结算</button>"

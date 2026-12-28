@@ -98,6 +98,8 @@ class _CartCheckout:
             self._hint("所选商品已失效或库存不足，请取消勾选")
         elif action == "reselect":
             self._hint("已拦截结算。请取消全部预选，逐行核对规格和数量后重新勾选，勿点全选。")
+        elif action == "changed" and self.phase == "review":
+            self._hint("已拦截提交。金额已变化，请重新核对订单和实付金额，确认后再操作。")
         elif action == "invalid" and self.phase != "result":
             self._hint("操作已拦截。请检查页面、登录状态和已选商品，等待当前步骤就绪。")
 
@@ -164,6 +166,8 @@ class _CartCheckout:
         elif status == "review" and self.phase == "checkout":
             self.phase = "review"
             self._hint("请逐项核对商品、规格、数量、收货地址和实付金额。确认购买才在官网点一次「提交订单」。")
+        elif status == "changed" and self.phase == "review":
+            self._hint("订单金额已变化，请重新核对订单和实付金额。")
         return None
 
     def run(self, task: SeckillTask) -> OrderResult:
