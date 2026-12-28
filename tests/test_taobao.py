@@ -346,6 +346,23 @@ class CartTest(CartFixture):
         self.assertNotIn(EventKind.SESSION, [event.kind for event in self.events])
         self.assertFalse(self.actions)
 
+    def test_manual_new_cart_div_btn_coupon_checkout(self):
+        self.routes[CART] = self.routes[CART].replace(
+            '<button id="checkout">结算</button>',
+            '<div id="checkout" class="btn--Q3S8InIj"><span>领券结算</span></div>'
+        )
+
+        def choose(page):
+            page.click("#checkout")
+            self.assertFalse(self.actions)
+            page.check("#second")
+            page.click("#checkout span")
+
+        status = self.drive(("逐行勾选后", choose), ("收货地址", self.submit))
+        self.assertEqual(status, TaskStatus.SUCCEEDED, self.messages())
+        self.assertEqual(self.actions, [("checkout", [False, True]), ("submit",)])
+        self.assertIn("已拦截结算", self.messages())
+
 
 class SimulatedClock:
     def __init__(self):
@@ -1131,6 +1148,256 @@ class ScheduledCartTest(CartFixture):
         self.assertEqual(self.scheduled(("已尝试提交", lambda p: self.scheduler.stop())), TaskStatus.FAILED)
         self.assertIn("勿重复提交", self.messages())
         self.assertEqual(self.actions, self.submitted)
+
+    def test_new_cart_div_btn_coupon_checkout_and_fixed_limit(self):
+        self.task.taobao_mode = "dry-run"
+        self.routes[CART] = self.routes[CART].replace(
+            '<input type="number" value="1">',
+            '<div class="quantity"><button disabled>−</button>'
+            '<input disabled value="1" max="1"><button disabled>+</button>'
+            '<span class="quantityLimit">限购1件</span></div>'
+            '<button type="button" onclick="recordAction(\'row-btn\')">去结算</button>',
+        ).replace(
+            '<button id="checkout">结算</button>',
+            '<aside class="settlementCard"><div class="title--a1b2">结算明细</div>'
+            '<button type="button" onclick="recordAction(\'coupon\')">领券</button>'
+            '<a href="javascript:void(0)" onclick="recordAction(\'addon\')">去凑单</a>'
+            '<div id="checkout" class="btn--Q3S8InIj"><span>领券结算</span><span class="sub--xyz">共减￥5</span></div>'
+            '</aside>'
+            '<div style="opacity:0"><div class="btn--ghost">结算</div></div>',
+        )
+
+        def choose(panel):
+            self.page.check("#second")
+            self.page.click("#checkout span")
+            self.assertFalse(self.actions)
+            panel.click("#read")
+
+        def verify_and_authorize(panel):
+            summary = panel.inner_text("#summary")
+            self.assertIn("商品 18 · SKU 22\n规格 B × 1", summary)
+            self.assertIn("结算按钮 可用（来源 按钮类名，候选数 1）", summary)
+            self.authorize(panel)
+
+        status = self.drive(("标签页读取商品", choose), ("确认任务明细", verify_and_authorize))
+        self.assertEqual(status, TaskStatus.REHEARSED, self.messages())
+        self.assertEqual(self.actions, self.checkout)
+        self.assertFalse(list(self.home.iterdir()))
+
+    def test_new_cart_clickable_div_and_shadow_dom_checkout(self):
+        self.task.taobao_mode = "dry-run"
+        self.routes[CART] = self.routes[CART].replace(
+            '<main>', '<div class="cart-shell scroll-disabled"><main>'
+        ).replace(
+            '<button id="checkout">结算</button>',
+            '</div><div id="shadow-bar"></div>'
+        ).replace(
+            "document.querySelector('#checkout').onclick = () => {",
+            """const shadowHost = document.querySelector('#shadow-bar');
+            const shadow = shadowHost.attachShadow({mode: 'open'});
+            shadow.innerHTML = '<div id="shadow-go" style="cursor:pointer"><span>去结算(1)</span></div>';
+            shadow.querySelector('#shadow-go').onclick = () => {"""
+        )
+
+        def choose(panel):
+            self.page.check("#second")
+            self.page.locator("#shadow-bar").locator("#shadow-go span").click()
+            self.assertFalse(self.actions)
+            panel.click("#read")
+
+        def verify_and_authorize(panel):
+            self.assertIn("结算按钮 可用（来源 可点击文本，候选数 1）", panel.inner_text("#summary"))
+            self.authorize(panel)
+
+        status = self.drive(("标签页读取商品", choose), ("确认任务明细", verify_and_authorize))
+        self.assertEqual(status, TaskStatus.REHEARSED, self.messages())
+        self.assertEqual(self.actions, self.checkout)
+
+    def test_classic_j_go_with_j_small_submit_prefers_primary(self):
+        self.task.taobao_mode = "dry-run"
+        self.routes[CART] = self.routes[CART].replace(
+            '<button id="checkout">结算</button>',
+            '<a id="J_SmallSubmit" class="submit-btn" href="javascript:void(0)" '
+            'onclick="recordAction(\'small\')">结 算</a>'
+            '<a id="J_Go" class="submit-btn" href="javascript:void(0)">结 算</a>',
+        ).replace("document.querySelector('#checkout')", "document.querySelector('#J_Go')")
+
+        def verify_and_authorize(panel):
+            self.assertIn("结算按钮 可用（来源 固定 ID，候选数 1）", panel.inner_text("#summary"))
+            self.authorize(panel)
+
+        status = self.drive(("标签页读取商品", self.select), ("确认任务明细", verify_and_authorize))
+        self.assertEqual(status, TaskStatus.REHEARSED, self.messages())
+        self.assertEqual(self.actions, self.checkout)
+
+    def test_checkout_missing_reports_sanitized_diagnostic(self):
+        self.routes[CART] = self.routes[CART].replace(
+            '<button id="checkout">结算</button>',
+            '<p>结算明细</p><button id="checkout" style="display:none">结算</button>',
+        )
+
+        def stop(panel):
+            self.assert_retryable(panel, "未找到购物车结算按钮")
+            self.assertIn("结算按钮 缺失（来源 无，候选数 0，原因 未命中结算按钮选择器）", panel.inner_text("#hint"))
+            self.assertNotIn("模拟商品", panel.inner_text("#hint"))
+            panel.click("#cancel")
+
+        with patch("seckill.adapters.taobao_scheduled.logger.warning") as warning:
+            status = self.drive(("标签页读取商品", self.select), ("读取失败", stop))
+        self.assertEqual(status, TaskStatus.CANCELLED)
+        warning.assert_called_once()
+        self.assertIn("结算按钮 缺失", warning.call_args.args[1])
+        self.assertNotIn("模拟商品", warning.call_args.args[1])
+        self.assertFalse(self.actions)
+
+    def test_checkout_disabled_without_presale_rejected_with_reason(self):
+        cases = [
+            ('<div id="checkout" class="btn--Q3S8InIj btn-disabled--abc">结算</div>', "来源 按钮类名，候选数 1，原因 禁用样式类"),
+            ('<div id="checkout" class="btn--Q3S8InIj" style="pointer-events:none">结算</div>', "来源 按钮类名，候选数 1，原因 禁止指针点击"),
+            ('<div id="checkout" class="btn--Q3S8InIj" aria-disabled="true">结算</div>', "来源 按钮类名，候选数 1，原因 aria-disabled 禁用"),
+            ('<div id="checkout" class="btn--Q3S8InIj" disabled>结算</div>', "来源 按钮类名，候选数 1，原因 disabled 属性禁用"),
+        ]
+        for markup, expected_diag in cases:
+            with self.subTest(expected_diag=expected_diag):
+                self.setUp()
+                self.routes[CART] = self.routes[CART].replace('<button id="checkout">结算</button>', markup)
+
+                def stop(panel):
+                    self.assert_retryable(panel, "当前不可点击")
+                    self.assertIn(expected_diag, panel.inner_text("#hint"))
+                    panel.click("#cancel")
+
+                status = self.drive(("标签页读取商品", self.select), ("读取失败", stop))
+                self.assertEqual(status, TaskStatus.CANCELLED)
+                self.assertFalse(self.actions)
+
+    def test_checkout_ambiguous_buttons_refused(self):
+        self.routes[CART] = self.routes[CART].replace(
+            '<button id="checkout">结算</button>',
+            '<div id="checkout" class="btn--shop">去结算</div><div class="btn--footer">结算</div>',
+        )
+
+        def stop(panel):
+            self.assert_retryable(panel, "多个结算按钮候选")
+            self.assertIn("结算按钮 歧义（来源 按钮类名，候选数 2，原因 存在多个可见候选）", panel.inner_text("#hint"))
+            panel.click("#cancel")
+
+        status = self.drive(("标签页读取商品", self.select), ("读取失败", stop))
+        self.assertEqual(status, TaskStatus.CANCELLED)
+        self.assertFalse(self.actions)
+
+    def test_bad_checkout_diagnostic_cannot_echo_page_data(self):
+        def choose(panel):
+            self.page.evaluate("""() => {
+                window.secKillScheduled = () => ({error: 'checkout-disabled',
+                    checkout: {state: 'disabled', source: 'fixture-private', count: 1, reason: 'secret-dom'}});
+            }""")
+            self.select(panel)
+
+        def stop(panel):
+            self.assert_retryable(panel, "当前不可点击")
+            self.assertNotIn("fixture-private", panel.inner_text("#hint"))
+            self.assertNotIn("secret-dom", panel.inner_text("#hint"))
+            panel.click("#cancel")
+
+        status = self.drive(("标签页读取商品", choose), ("读取失败", stop))
+        self.assertEqual(status, TaskStatus.CANCELLED)
+        self.assertNotIn("fixture-private", self.messages())
+        self.assertNotIn("secret-dom", self.messages())
+        self.assertFalse(self.actions)
+
+    def test_checkout_dynamically_rendered_can_retry_read(self):
+        self.task.taobao_mode = "dry-run"
+        self.routes[CART] = self.routes[CART].replace(
+            '<button id="checkout">结算</button>',
+            '<p>结算明细</p><div id="bar"></div>',
+        ).replace("document.querySelector('#checkout').onclick", "window.checkoutHandler")
+
+        def mount_and_retry(panel):
+            self.assert_retryable(panel, "结算按钮 缺失")
+            self.page.evaluate("""() => {
+                const btn = document.createElement('div');
+                btn.className = 'submit-btn--dyn';
+                btn.textContent = '领券结算(1)';
+                btn.onclick = window.checkoutHandler;
+                document.querySelector('#bar').appendChild(btn);
+            }""")
+            panel.click("#read")
+
+        status = self.drive(
+            ("标签页读取商品", self.select),
+            ("读取失败", mount_and_retry),
+            ("确认任务明细", self.authorize),
+        )
+        self.assertEqual(status, TaskStatus.REHEARSED, self.messages())
+        self.assertEqual(self.actions, self.checkout)
+
+    def test_presale_disabled_checkout_waits_and_fires_when_enabled_at_target(self):
+        self.routes[CART] = self.routes[CART].replace(
+            '<input type="number" value="1">',
+            '<div class="quantity"><input disabled value="1" max="1"><span class="quantityLimit">限购1件</span></div>'
+            '<span>20:00 开抢</span>',
+        ).replace(
+            '<button id="checkout">结算</button>',
+            '<p>结算明细</p><div id="checkout" class="btn--Q3S8InIj btn-disabled--pre">待开售</div>',
+        )
+
+        orig_pause = self.clock.pause
+        enabled = {"done": False}
+
+        def enable_shortly_after_target(seconds):
+            orig_pause(seconds)
+            if not enabled["done"] and self.clock.elapsed >= 20.2:
+                enabled["done"] = True
+                self.page.evaluate("""() => {
+                    const el = document.querySelector('#checkout');
+                    el.className = 'btn--Q3S8InIj';
+                    el.textContent = '领券结算';
+                }""")
+
+        def verify_presale_and_authorize(panel):
+            summary = panel.inner_text("#summary")
+            self.assertIn("结算按钮暂不可点", summary)
+            self.assertIn("未开售或倒计时暂不可点", summary)
+            self.authorize(panel)
+
+        with patch.object(ScheduledCheckout, "_pause", lambda _self, s: enable_shortly_after_target(s)):
+            status = self.drive(("标签页读取商品", self.select), ("确认任务明细", verify_presale_and_authorize))
+        self.assertEqual(status, TaskStatus.SUCCEEDED, self.messages())
+        self.assertEqual(self.actions, self.submitted)
+        self.assertGreaterEqual(self.clock.elapsed, 20.2)
+
+    def test_presale_still_disabled_at_target_halts_without_click(self):
+        self.routes[CART] = self.routes[CART].replace(
+            '<span class="sku">规格 B</span>',
+            '<span class="sku">规格 B</span><span>即将开售</span>',
+        ).replace(
+            '<button id="checkout">结算</button>',
+            '<div id="checkout" class="btn--Q3S8InIj btn-disabled--pre">结算</div>',
+        )
+
+        status = self.scheduled()
+        self.assertEqual(status, TaskStatus.FAILED, self.messages())
+        self.assertFalse(self.actions)
+        self.assertFalse(list(self.home.iterdir()))
+
+    def test_presale_price_over_limit_still_blocked(self):
+        self.routes[CART] = self.routes[CART].replace(
+            '<span class="sku">规格 B</span>',
+            '<span class="sku">规格 B</span><span>即将开抢</span>',
+        ).replace(
+            '<button id="checkout">结算</button>',
+            '<div id="checkout" class="btn--Q3S8InIj btn-disabled--pre">结算</div>',
+        )
+        self.routes[ORDER] = self.routes[ORDER].replace("￥19.90", "￥19.91")
+
+        def unlock_at_target(panel):
+            self.page.evaluate("document.querySelector('#checkout').className = 'btn--Q3S8InIj'")
+
+        status = self.scheduled(("正在复核购物车", unlock_at_target))
+        self.assertEqual(status, TaskStatus.FAILED, self.messages())
+        self.assertIn("超过上限", self.messages())
+        self.assertEqual(self.actions, self.checkout)
 
 
 if __name__ == "__main__":
