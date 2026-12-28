@@ -17,10 +17,25 @@ from .taobao import _CartCheckout, _host, _install_script, _ORDERS, _UNCERTAIN, 
 
 _RESOURCES = resource_dir() / "config/platforms"
 _LATE_SECONDS = 2
+_CART_ERRORS = {
+    "unselected": "尚未勾选商品，请在购物车逐行勾选",
+    "unknown-row": "存在无法核对的选中项，请取消预选并逐行勾选",
+    "unavailable": "所选商品已失效或库存不足，请取消勾选",
+    "item": "无法唯一识别商品 ID、SKU、规格或数量，请检查商品行是否完整",
+    "reselect": "请先取消预选，设置数量后逐行勾选，勿点全选",
+    "count": "已选行数与官网汇总不符或汇总缺失，请检查其他已选商品",
+    "checkout": "结算按钮缺失、不可用或有歧义，请检查购物车",
+    "duplicate": "同一 SKU 存在重复商品行，请只保留一行勾选",
+    "changed": "核对后选择已变化",
+}
 
 
 class _Halt(Exception):
     """只携带可在日志中显示的固定提示。"""
+
+
+class _CartReadError(_Halt):
+    """仅在首次核对前允许本人修正选择后重读。"""
 
 
 class ScheduledCheckout(_CartCheckout):
@@ -61,17 +76,18 @@ class ScheduledCheckout(_CartCheckout):
         ):
             raise _Halt("已错过目标时间，停止执行")
         if now >= self.deadline:
+            if self.phase in {"start", "cart"}:
+                raise _Halt("登录、选品或授权超时，未结算，请重新开始任务")
             raise _Halt("操作超时或页面结构变化，定时任务已停止")
         return remaining
 
     def _decision(self, countdown: int | None = None) -> dict:
         if self.panel.is_closed() or self.panel.url != "about:blank":
             raise StepInterrupted("已关闭本机核对页")
-        result = self.panel.evaluate("""seconds => {
-            if (seconds !== null && decision.state === 'authorized')
-                get('hint').textContent = '距离自动结算还有 ' + seconds + ' 秒，可取消本次任务。';
-            return decision;
-        }""", countdown)
+        prepare = None
+        if self.phase == "cart":
+            prepare = ceil(min(self.deadline - monotonic(), self.clock.seconds_until(self.target)))
+        result = self.panel.evaluate("poll", {"prepare": prepare, "countdown": countdown})
         if result["state"] == "cancel":
             raise StepInterrupted("已取消定时任务")
         return result
@@ -97,15 +113,23 @@ class ScheduledCheckout(_CartCheckout):
         return state
 
     def _snapshot(self) -> dict:
-        if not self.adapter.is_cart(self.page.url) and _host(self.page.url) not in _ORDERS:
+        cart = self.adapter.is_cart(self.page.url)
+        if not cart and _host(self.page.url) not in _ORDERS:
             raise _Halt("已离开淘宝购物车或订单确认页")
         data = self.page.evaluate("key => window.secKillScheduled(key)", self.key)
-        if not data or data.get("error"):
-            raise _Halt(data.get("error") if data else "页面状态异常")
+        if not isinstance(data, dict) or data.get("error") or not data.get("items"):
+            code = data.get("error") if isinstance(data, dict) else None
+            if cart:
+                message = _CART_ERRORS.get(code) if isinstance(code, str) else None
+                raise _CartReadError(message or "购物车页面发生变化，请等待页面加载完成")
+            raise _Halt(code or "页面状态异常")
         return data
 
     def _cart(self) -> dict:
-        if self._state() != "cart" or not self.adapter.is_logged_in(self.page):
+        state = self._state()
+        if self.adapter.is_cart(self.page.url) and state in {"loading", "unknown"}:
+            raise _CartReadError("购物车尚未加载完整或页面结构已变化")
+        if state != "cart" or not self.adapter.is_cart(self.page.url) or not self.adapter.is_logged_in(self.page):
             raise _Halt("无法确认购物车和登录状态")
         return self._snapshot()
 
@@ -139,14 +163,35 @@ class ScheduledCheckout(_CartCheckout):
         self.page.bring_to_front()
         self.bus.emit(EventKind.SESSION, "请取消预选，设置数量并逐行勾选，再切换到「SecKill 本机核对」标签页读取商品。")
 
-    def _authorize(self) -> tuple[dict, dict]:
+    def _read_selection(self) -> dict:
         while True:
             self._tick()
-            self._state()
-            if self._decision()["state"] == "read":
-                break
+            reading = self._decision()["state"] == "read"
+            if self.page.is_closed():
+                raise StepInterrupted("已关闭淘宝窗口")
+            reason = None
+            try:
+                if reading:
+                    return self._cart()
+                self._state()
+            except _CartReadError as exc:
+                reason = str(exc)
+            except Error:
+                if self.page.is_closed() or not self.adapter.is_cart(self.page.url):
+                    raise
+                reason = "浏览器暂时无法读取购物车，请等待页面加载完成"
+            if not self.adapter.is_cart(self.page.url):
+                raise _Halt("已离开淘宝购物车")
+            if reading and reason:
+                self._tick()
+                message = f"读取失败：{reason}。修正后请再次点击「读取所选商品」。"
+                if self.panel.evaluate("retryRead", message):
+                    self.bus.log(message, "warning")
             self._pause(0.5)
-        cart = self._cart()
+
+    def _authorize(self) -> tuple[dict, dict]:
+        cart = self._read_selection()
+        self._tick()
         mode = "定时自动提交一次" if self.auto else "定时演练"
         lines = [f"{mode} · 北京时间 {self.target:%Y-%m-%d %H:%M:%S}",
                  f"实付款上限（含运费）￥{self.limit // 100}.{self.limit % 100:02d}"]

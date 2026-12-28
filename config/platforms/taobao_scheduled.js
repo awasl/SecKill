@@ -48,7 +48,7 @@
     }
 
     function readCart() {
-        if (selectionChanged) return {error: '核对后选择已变化'};
+        if (selectionChanged) return {error: 'changed'};
         const items = [];
         for (const box of controls(document)) {
             if (!box.checked && box.getAttribute('aria-checked') !== 'true') continue;
@@ -56,22 +56,21 @@
             if (!row) {
                 if (box.closest('label')?.innerText.includes('全选') ||
                     box.closest('[class*="selectAll" i], [class*="shopHeader" i], [class*="shopInfo" i]')) continue;
-                return {error: '存在无法核对的选中项，请取消预选并逐行勾选'};
+                return {error: 'unknown-row'};
             }
             const current = itemFor(box);
-            if (current.unavailable) return {error: '所选商品已失效或库存不足'};
+            if (current.unavailable) return {error: 'unavailable'};
             const item = readItem(row);
-            if (!item) return {error: '无法唯一识别商品 ID、SKU、规格或数量'};
+            if (!item) return {error: 'item'};
             if (choices.get(box) !== JSON.stringify([current.key, item]))
-                return {error: '请先取消预选，设置数量后逐行勾选，勿点全选'};
+                return {error: 'reselect'};
             items.push(item);
         }
+        if (!items.length) return {error: 'unselected'};
         const counts = [...compact(document.body.innerText).matchAll(
             /已选(?:择)?(?:商品)?[：:]?(\d+)(?:件|个)|结算[（(](\d+)[）)]/g
         )].map(m => Number(m[1] || m[2]));
-        if (!items.length || !counts.length || counts.some(n => n !== items.length))
-            return {error: '请逐行勾选并确认已选商品行数与官网汇总一致'};
-        frozen = true;
+        if (!counts.length || counts.some(n => n !== items.length)) return {error: 'count'};
         return {items};
     }
 
@@ -115,15 +114,15 @@
 
     function inspect() {
         if (status() !== (cart ? 'cart' : 'review')) return {error: '页面状态发生变化，请检查登录、库存和验证提示'};
+        const data = cart ? readCart() : readOrder();
+        if (data.error) return data;
         const expected = cart ? checkout : /^(?:确认)?提交订单$/;
         const candidates = shown(document, buttons).filter(el =>
             expected.test(label(el)) && !shown(el, buttons).length);
         if (candidates.length !== 1 || disabled(candidates[0]))
-            return {error: '结算或提交按钮缺失、不可用或有歧义'};
-        const data = cart ? readCart() : readOrder();
-        if (data.error) return data;
+            return {error: cart ? 'checkout' : '提交按钮缺失、不可用或有歧义'};
         const keys = data.items.map(item => item.id + '/' + item.sku);
-        if (new Set(keys).size !== keys.length) return {error: '同一 SKU 存在重复商品行'};
+        if (new Set(keys).size !== keys.length) return {error: cart ? 'duplicate' : '同一 SKU 存在重复商品行'};
         data.items.sort((a, b) => (a.id + '/' + a.sku).localeCompare(b.id + '/' + b.sku));
         return {data, button: candidates[0]};
     }
@@ -133,7 +132,12 @@
     window.secKillScheduled = (token, expected, ttl) => {
         if (token !== key || used) return null;
         const view = inspect();
-        if (!expected) return view.error ? {error: view.error} : view.data;
+        if (view.error) return expected ? null : {error: view.error};
+        if (!expected) {
+            // 只有完整核对成功后才锁定选择，读取失败时允许本人重新勾选。
+            if (cart) frozen = true;
+            return view.data;
+        }
         if (!view.data || pending || JSON.stringify(view.data) !== JSON.stringify(expected)) return null;
         pending = {button: view.button, data: JSON.stringify(expected), start: Date.now(), ttl};
         return view.button;
