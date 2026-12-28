@@ -482,6 +482,181 @@ class ScheduledCartTest(CartFixture):
         self.assertEqual(panel.inner_text("#summary"), "")
         self.assertFalse(self.actions)
 
+    def test_split_rows_keep_long_ids_and_separate_skus(self):
+        product = "90071992547409931234"
+        skus = ("90071992547409931235", "90071992547409931236")
+        rows = []
+        for name, sku, qty in zip(("first", "second"), skus, (2, 3)):
+            rows.append(f"""
+                <article class="skuItem" data-item-id="{product}" data-sku-id="{sku}">
+                  <div><input id="{name}" type="checkbox">
+                    <a href="https://detail.tmall.com/item.htm?itemId={product}">模拟商品</a>
+                  </div>
+                  <span class="skuText">规格 {name}</span>
+                  <div class="item-amount"><button>−</button>
+                    <input type="text" value="{qty}"><button>+</button></div>
+                </article>""")
+        before, rest = self.routes[CART].split("<main>")
+        self.routes[CART] = before + "<main>" + "".join(rows) + "</main>" + rest.split("</main>")[1]
+
+        def choose(panel):
+            self.page.check("#first")
+            self.select(panel)
+
+        def verify(panel):
+            summary = panel.inner_text("#summary")
+            self.assertIn(f"商品 {product} · SKU {skus[0]}\n规格 first × 2", summary)
+            self.assertIn(f"商品 {product} · SKU {skus[1]}\n规格 second × 3", summary)
+            panel.click("#cancel")
+
+        status = self.drive(("标签页读取商品", choose), ("确认任务明细", verify))
+        self.assertEqual(status, TaskStatus.CANCELLED)
+        self.assertNotIn(product, self.messages())
+        self.assertFalse(self.actions)
+
+    def test_named_fields_and_image_link_match_order(self):
+        self.task.taobao_mode = "dry-run"
+        self.routes[CART] = self.routes[CART].replace(
+            'id=18&skuId=22">模拟商品</a>',
+            'item_id=18&skuID=22"><img width="12" height="12"></a><span class="itemTitle">模拟商品</span>'
+        ).replace('<span class="sku">规格 B', '<span aria-label="商品规格">规格 B').replace(
+            '<input type="number" value="1">', '<input name="quantity" type="text" value="1">'
+        )
+        self.assertEqual(self.scheduled(), TaskStatus.REHEARSED, self.messages())
+        self.assertEqual(self.actions, self.checkout)
+
+    def test_quantity_stepper_uses_input_not_button_text(self):
+        self.routes[CART] = self.routes[CART].replace(
+            '<input type="number" value="1">',
+            '<div class="quantity"><button>−</button><input value="3"><button>+</button></div>'
+        )
+
+        def verify(panel):
+            self.assertIn("规格 B × 3", panel.inner_text("#summary"))
+            panel.click("#cancel")
+
+        status = self.drive(("标签页读取商品", self.select), ("确认任务明细", verify))
+        self.assertEqual(status, TaskStatus.CANCELLED)
+        self.assertFalse(self.actions)
+
+    def test_late_sku_requires_reselection_before_review(self):
+        self.routes[CART] = self.routes[CART].replace("&skuId=22", "")
+
+        def loaded(panel):
+            self.assert_retryable(panel, "SKU 缺失")
+            self.assertIn("商品 ID 正常", panel.inner_text("#hint"))
+            self.assertIn("数量 正常", panel.inner_text("#hint"))
+            self.page.evaluate("document.querySelector('#second').parentElement.dataset.skuid = '22'")
+            panel.click("#read")
+
+        def reselect(panel):
+            self.assert_retryable(panel, "重新勾选")
+            self.page.uncheck("#second")
+            self.select(panel)
+
+        def verify(panel):
+            self.assertIn("SKU 22", panel.inner_text("#summary"))
+            panel.click("#cancel")
+
+        status = self.drive(("标签页读取商品", self.select), ("读取失败", loaded),
+                            ("读取失败", reselect), ("确认任务明细", verify))
+        self.assertEqual(status, TaskStatus.CANCELLED)
+        self.assertFalse(self.actions)
+
+    def assert_field_error(self, reason):
+        def stop(panel):
+            self.assert_retryable(panel, reason)
+            self.assertNotIn("模拟商品", panel.inner_text("#hint"))
+            self.assertNotIn("90071992547409931234", panel.inner_text("#hint"))
+            panel.click("#cancel")
+
+        status = self.drive(("标签页读取商品", self.select), ("读取失败", stop))
+        self.assertEqual(status, TaskStatus.CANCELLED)
+        self.assertNotIn("90071992547409931234", self.messages())
+        self.assertFalse(self.actions)
+
+    def test_conflicting_row_id_and_link_rejected(self):
+        self.routes[CART] = self.routes[CART].replace(
+            'id="second"', 'id="second" data-itemid="90071992547409931234"'
+        )
+        self.assert_field_error("商品 ID 冲突")
+
+    def test_conflicting_sku_aliases_rejected(self):
+        self.routes[CART] = self.routes[CART].replace("skuId=22", "skuId=22&sku_id=90071992547409931234")
+        self.assert_field_error("SKU 冲突")
+
+    def test_ambiguous_quantity_rejected(self):
+        self.routes[CART] = self.routes[CART].replace(
+            '<input type="number" value="1">', '<input type="number" value="1"><input name="quantity" value="2">'
+        )
+        self.assert_field_error("数量 冲突")
+
+    def test_unselected_or_hidden_sku_is_not_a_source(self):
+        self.routes[CART] = self.routes[CART].replace("&skuId=22", "").replace(
+            '<span class="sku">规格 B', '<i hidden data-sku-id="22"></i><span class="sku">规格 B'
+        )
+        self.assert_field_error("SKU 缺失")
+
+    def test_missing_variant_is_not_inferred_from_title(self):
+        self.routes[CART] = self.routes[CART].replace('<span class="sku">规格 B</span>', "")
+        self.assert_field_error("规格 缺失")
+
+    def test_cart_link_uses_named_attributes_and_dimension_labels(self):
+        self.routes[CART] = self.routes[CART].replace(
+            'item.htm?id=18&skuId=22"', 'item.htm" data-item-id="18" data-skuid="22"'
+        ).replace('<span class="sku">规格 B</span>',
+                  '<span class="sku">颜色：蓝</span><span class="sku">尺码：大</span>')
+
+        def verify(panel):
+            self.assertIn("商品 18 · SKU 22\n颜色：蓝 尺码：大 × 1", panel.inner_text("#summary"))
+            panel.click("#cancel")
+
+        status = self.drive(("标签页读取商品", self.select), ("确认任务明细", verify))
+        self.assertEqual(status, TaskStatus.CANCELLED)
+        self.assertFalse(self.actions)
+
+    def test_cart_link_tracking_parameter_is_not_item_id(self):
+        self.routes[CART] = self.routes[CART].replace("id=18&skuId=22", "track_id=18&skuId=22")
+        self.assert_field_error("商品 ID 缺失")
+
+    def test_duplicate_spec_dimension_is_ambiguous(self):
+        self.routes[CART] = self.routes[CART].replace(
+            '<span class="sku">规格 B</span>',
+            '<span class="sku">颜色：蓝</span><span class="sku">颜色：红</span>'
+        )
+        self.assert_field_error("规格 冲突")
+
+    def test_invalid_quantity_is_not_rounded(self):
+        self.routes[CART] = self.routes[CART].replace(
+            '<input type="number" value="1">', '<input name="quantity" value="1.2">'
+        )
+        self.assert_field_error("数量 无效")
+
+    def test_container_quantity_conflicts_with_input(self):
+        self.routes[CART] = self.routes[CART].replace(
+            '<input type="number" value="1">',
+            '<div role="spinbutton" aria-valuenow="2"><input type="number" value="1"></div>'
+        )
+        self.assert_field_error("数量 冲突")
+
+    def test_bad_diagnostic_cannot_echo_page_data(self):
+        def choose(panel):
+            self.page.evaluate("""() => {
+                window.secKillScheduled = () => ({error: 'item',
+                    fields: {id: {state: 'ok', source: 'fixture-private', count: 1}}});
+            }""")
+            self.select(panel)
+
+        def stop(panel):
+            self.assert_retryable(panel, "商品行信息")
+            self.assertNotIn("fixture-private", panel.inner_text("#hint"))
+            panel.click("#cancel")
+
+        status = self.drive(("标签页读取商品", choose), ("读取失败", stop))
+        self.assertEqual(status, TaskStatus.CANCELLED)
+        self.assertNotIn("fixture-private", self.messages())
+        self.assertFalse(self.actions)
+
     def test_read_again_only_shows_review_until_authorized(self):
         def retry(panel):
             self.assert_retryable(panel, "尚未勾选")
