@@ -29,10 +29,61 @@ _CART_ERRORS = {
     "quantity-changed": "勾选后实际购买数量已变化，请核对件数后重新勾选",
     "item-changed": "勾选后商品、SKU、标题或规格已变化，请核对后重新勾选",
     "count": "已选行数与官网汇总不符或汇总缺失，请检查其他已选商品",
+    "checkout-missing": "未找到购物车结算按钮，请检查页面是否加载完整或布局是否变化",
+    "checkout-disabled": "找到购物车结算按钮但当前不可点击，请检查商品状态或等待开售",
+    "checkout-ambiguous": "购物车存在多个结算按钮候选，无法唯一确认，请检查购物车",
     "checkout": "结算按钮缺失、不可用或有歧义，请检查购物车",
     "duplicate": "同一 SKU 存在重复商品行，请只保留一行勾选",
     "changed": "核对后选择已变化",
 }
+_CHECKOUT_STATES = {
+    "ready": "可用",
+    "missing": "缺失",
+    "disabled": "不可用",
+    "ambiguous": "歧义",
+}
+_CHECKOUT_SOURCES = {
+    "id": "固定 ID",
+    "semantic": "语义按钮",
+    "class": "按钮类名",
+    "clickable": "可点击文本",
+    "mixed": "多种来源",
+    "none": "无",
+}
+_CHECKOUT_REASONS = {
+    "none": "可点击",
+    "not-found": "未命中结算按钮选择器",
+    "multiple": "存在多个可见候选",
+    "not-on-sale": "未开售或倒计时暂不可点",
+    "native-disabled": "原生禁用属性",
+    "aria-disabled": "aria-disabled 禁用",
+    "disabled-attr": "disabled 属性禁用",
+    "disabled-class": "禁用样式类",
+    "pointer-events": "禁止指针点击",
+    "not-allowed": "不可点击光标",
+}
+
+
+def _checkout_diagnostic(info: Any) -> str:
+    """只显示预定义的结算按钮状态、来源、候选数和禁用原因，不回显页面内容。"""
+    if not isinstance(info, dict):
+        return ""
+    state = info.get("state")
+    source = info.get("source")
+    count = info.get("count")
+    reason = info.get("reason")
+    if (
+        not isinstance(state, str) or state not in _CHECKOUT_STATES
+        or not isinstance(source, str) or source not in _CHECKOUT_SOURCES
+        or not isinstance(reason, str) or reason not in _CHECKOUT_REASONS
+        or type(count) is not int or count < 0
+    ):
+        return ""
+    shown_count = count if count < 10 else "10+"
+    parts = [f"来源 {_CHECKOUT_SOURCES[source]}", f"候选数 {shown_count}"]
+    if state != "ready":
+        parts.append(f"原因 {_CHECKOUT_REASONS[reason]}")
+    return f"结算按钮 {_CHECKOUT_STATES[state]}（{'，'.join(parts)}）"
 
 
 def _field_diagnostic(fields: Any) -> str:
@@ -69,6 +120,10 @@ class _Halt(Exception):
 
 class _CartReadError(_Halt):
     """仅在首次核对前允许本人修正选择后重读。"""
+
+    def __init__(self, message: str, code: str = "") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 class ScheduledCheckout(_CartCheckout):
@@ -149,24 +204,37 @@ class ScheduledCheckout(_CartCheckout):
         cart = self.adapter.is_cart(self.page.url)
         if not cart and _host(self.page.url) not in _ORDERS:
             raise _Halt("已离开淘宝购物车或订单确认页")
-        data = self.page.evaluate("key => window.secKillScheduled(key)", self.key)
+        if cart:
+            data = self.page.evaluate(
+                "args => window.secKillScheduled(args[0], null, null, args[1])",
+                [self.key, self.phase == "cart"],
+            )
+        else:
+            data = self.page.evaluate("key => window.secKillScheduled(key)", self.key)
         if not isinstance(data, dict) or data.get("error") or not data.get("items"):
             code = data.get("error") if isinstance(data, dict) else None
             if cart:
                 message = _CART_ERRORS.get(code) if isinstance(code, str) else None
-                if code == "item":
+                if code == "item" and message:
                     message += _field_diagnostic(data.get("fields"))
-                raise _CartReadError(message or "购物车页面发生变化，请等待页面加载完成")
+                elif code in {"checkout-missing", "checkout-disabled", "checkout-ambiguous", "checkout"} and message:
+                    diag = _checkout_diagnostic(data.get("checkout"))
+                    if diag:
+                        message += "。本机诊断：" + diag
+                raise _CartReadError(message or "购物车页面发生变化，请等待页面加载完成",
+                                     code if isinstance(code, str) else "")
             raise _Halt(code or "页面状态异常")
         return data
 
-    def _cart(self) -> dict:
+    def _cart(self) -> tuple[dict, dict | None]:
         state = self._state()
         if self.adapter.is_cart(self.page.url) and state in {"loading", "unknown"}:
-            raise _CartReadError("购物车尚未加载完整或页面结构已变化")
+            raise _CartReadError("购物车尚未加载完整或页面结构已变化", "loading")
         if state != "cart" or not self.adapter.is_cart(self.page.url) or not self.adapter.is_logged_in(self.page):
             raise _Halt("无法确认购物车和登录状态")
-        return self._snapshot()
+        data = self._snapshot()
+        checkout = data.get("checkout") if isinstance(data.get("checkout"), dict) else None
+        return {"items": data["items"]}, checkout
 
     def _prepare(self) -> None:
         self._tick()
@@ -198,7 +266,7 @@ class ScheduledCheckout(_CartCheckout):
         self.page.bring_to_front()
         self.bus.emit(EventKind.SESSION, "请取消预选，核对实际数量后逐行勾选，数量正确无需调整。切换到「SecKill 本机核对」标签页读取商品。")
 
-    def _read_selection(self) -> dict:
+    def _read_selection(self) -> tuple[dict, dict | None]:
         while True:
             self._tick()
             reading = self._decision()["state"] == "read"
@@ -227,11 +295,17 @@ class ScheduledCheckout(_CartCheckout):
             self._pause(0.5)
 
     def _authorize(self) -> tuple[dict, dict]:
-        cart = self._read_selection()
+        cart, checkout = self._read_selection()
         self._tick()
         mode = "定时自动提交一次" if self.auto else "定时演练"
         lines = [f"{mode} · 北京时间 {self.target:%Y-%m-%d %H:%M:%S}",
                  f"实付款上限（含运费）￥{self.limit // 100}.{self.limit % 100:02d}"]
+        diag = _checkout_diagnostic(checkout)
+        if isinstance(checkout, dict) and checkout.get("state") == "disabled":
+            lines.append(f"结算按钮暂不可点（{diag}），到点仅在其唯一且变为可点击后才结算")
+            logger.warning("淘宝购物车提前核对通过但结算按钮暂不可点：%s", diag)
+        elif diag:
+            lines.append(diag)
         for item in cart["items"]:
             lines.append(f"\n{item['title']}\n商品 {item['id']} · SKU {item['sku']}\n"
                          f"{item['variant']} × {item['quantity']}")
@@ -242,11 +316,30 @@ class ScheduledCheckout(_CartCheckout):
             self._state()
             decision = self._decision()
             if decision["state"] == "authorized":
-                if not decision["address"] or not decision["recipient"] or self._cart() != cart:
+                confirmed, _ = self._cart()
+                if not decision["address"] or not decision["recipient"] or confirmed != cart:
                     raise _Halt("收货信息缺失或所选商品已变化")
                 self._tick()
                 return cart, decision
             self._pause(0.5)
+
+    def _await_ready_cart(self, cart: dict) -> None:
+        while True:
+            remaining = self._tick()
+            if self._decision()["state"] != "authorized":
+                raise _Halt("授权已失效")
+            try:
+                current, _ = self._cart()
+            except _CartReadError as exc:
+                if exc.code == "checkout-disabled" and remaining > -_LATE_SECONDS:
+                    wait = min(0.1, _LATE_SECONDS + remaining, self.deadline - monotonic())
+                    if wait > 0:
+                        self._pause(wait)
+                        continue
+                raise _Halt(f"到点复核失败：{exc}") from None
+            if current != cart:
+                raise _Halt("到点复核时商品、SKU 或数量已变化")
+            return
 
     def _countdown(self) -> None:
         self.phase = "waiting"
@@ -362,8 +455,7 @@ class ScheduledCheckout(_CartCheckout):
             self._prepare()
             cart, decision = self._authorize()
             self._countdown()
-            if self._cart() != cart:
-                raise _Halt("到点复核时商品、SKU 或数量已变化")
+            self._await_ready_cart(cart)
             if self.auto:
                 self._reserve()
             self._click("checkout", cart)

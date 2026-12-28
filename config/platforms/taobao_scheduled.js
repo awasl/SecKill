@@ -1,9 +1,9 @@
 // 只读官网显示的商品行、订单汇总和收货信息。无法唯一识别时拒绝操作。
-(({visible, disabled, compact, checkout, submit, boxes, controls, rowFor, itemFor, status}, key) => {
+(({visible, disabled, compact, checkout, submit, boxes, controls, rowFor, itemFor, status,
+   containsDeep, locateCartCheckout, locateSubmitButton, resolveActionButton}, key) => {
     const cart = location.host === 'cart.taobao.com';
     let choices = new WeakMap();
-    const buttons = 'button, a, [role=button], #J_Go, #submitOrder, input[type=submit], ' +
-        '[class*="submitBtn" i], [class*="submitOrder" i], [class*="checkoutBtn" i], .go-btn';
+    const interactive = 'button, a, [role=button], #J_Go, #J_SmallSubmit, #submitOrder, input[type=submit], input';
     const product = 'a[href*="item.taobao.com"], a[href*="detail.tmall.com"]';
     const titles = '[class*="itemTitle" i], [class*="item-title" i], [class*="productTitle" i]';
     const specs = '[class*="sku" i], [class*="prop" i], [class*="spec" i], [class*="variant" i], ' +
@@ -125,6 +125,7 @@
     function readCart() {
         if (selectionChanged) return {error: 'changed'};
         const items = [];
+        const rows = [];
         for (const box of controls(document)) {
             if (!box.checked && box.getAttribute('aria-checked') !== 'true') continue;
             const row = rowFor(box);
@@ -146,13 +147,14 @@
             if (JSON.stringify(choice.item) !== JSON.stringify(item)) return {error: 'item-changed'};
             choice.box = box;
             items.push(item);
+            rows.push(row);
         }
         if (!items.length) return {error: 'unselected'};
         const counts = [...compact(document.body.innerText).matchAll(
             /已选(?:择)?(?:商品)?[：:]?(\d+)(?:件|个)|结算[（(](\d+)[）)]/g
         )].map(m => Number(m[1] || m[2]));
         if (!counts.length || counts.some(n => n !== items.length)) return {error: 'count'};
-        return {items};
+        return {items, rows};
     }
 
     // 限定到最小的完整商品行，同一行的图片和标题可能各有一个链接。
@@ -193,43 +195,58 @@
         return {items, address, recipient, shipping, total: amount[1]};
     }
 
-    function inspect() {
+    function inspect(allowPresaleDisabled = false) {
         if (status() !== (cart ? 'cart' : 'review')) return {error: '页面状态发生变化，请检查登录、库存和验证提示'};
-        const data = cart ? readCart() : readOrder();
-        if (data.error) return data;
-        const expected = cart ? checkout : /^(?:确认)?提交订单$/;
-        const candidates = shown(document, buttons).filter(el =>
-            expected.test(label(el)) && !shown(el, buttons).length);
-        if (candidates.length !== 1 || disabled(candidates[0]))
-            return {error: cart ? 'checkout' : '提交按钮缺失、不可用或有歧义'};
+        const raw = cart ? readCart() : readOrder();
+        if (raw.error) return raw;
+        const rows = raw.rows || [];
+        const data = cart ? {items: raw.items} : raw;
         const keys = data.items.map(item => item.id + '/' + item.sku);
         if (new Set(keys).size !== keys.length) return {error: cart ? 'duplicate' : '同一 SKU 存在重复商品行'};
         data.items.sort((a, b) => (a.id + '/' + a.sku).localeCompare(b.id + '/' + b.sku));
-        return {data, button: candidates[0]};
+        const found = cart ? locateCartCheckout(rows) : locateSubmitButton();
+        const checkoutInfo = {
+            state: found.state,
+            source: found.source,
+            count: found.count,
+            reason: found.reason,
+        };
+        if (cart) {
+            if (found.state === 'missing') return {error: 'checkout-missing', checkout: checkoutInfo};
+            if (found.state === 'ambiguous') return {error: 'checkout-ambiguous', checkout: checkoutInfo};
+            if (found.state === 'disabled' && (!allowPresaleDisabled || found.reason !== 'not-on-sale')) {
+                return {error: 'checkout-disabled', checkout: checkoutInfo};
+            }
+        } else if (found.state !== 'ready') {
+            return {error: '提交按钮缺失、不可用或有歧义'};
+        }
+        return {data, button: found.button, checkout: checkoutInfo};
     }
 
     // Python 只向本任务的当前文档签发一次很短的点击许可。滚动、悬浮或鼠标按下
     // 都可能改变价格，故在官网收到 click 之前还要对照整份快照。
-    window.secKillScheduled = (token, expected, ttl) => {
+    window.secKillScheduled = (token, expected, ttl, allowPresaleDisabled = false) => {
         if (token !== key || used) return null;
-        const view = inspect();
+        const view = inspect(!expected && Boolean(allowPresaleDisabled));
         if (view.error) return expected ? null : view;
         if (!expected) {
             // 只有完整核对成功后才锁定选择，读取失败时允许本人重新勾选。
             if (cart) frozen = true;
-            return view.data;
+            return cart ? {items: view.data.items, checkout: view.checkout} : view.data;
         }
-        if (!view.data || pending || JSON.stringify(view.data) !== JSON.stringify(expected)) return null;
+        if (!view.data || !view.button || view.checkout?.state !== 'ready' ||
+            pending || JSON.stringify(view.data) !== JSON.stringify(expected)) return null;
         pending = {button: view.button, data: JSON.stringify(expected), start: Date.now(), ttl};
         return view.button;
     };
 
     window.addEventListener('click', event => {
-        const direct = event.target.closest(boxes);
+        const target = event.composedPath?.()[0] || event.target;
+        const direct = target.closest?.(boxes);
         // 部分页面在关联标签上处理勾选，阻止浏览器向原生复选框转发 click。
         let box = direct;
-        if (cart && !box && !event.target.closest(buttons + ', input')) {
-            const linked = event.target.closest('label')?.control;
+        if (cart && !box && !target.closest?.(interactive)) {
+            const linked = target.closest?.('label')?.control;
             if (linked?.matches('input[type=checkbox]')) box = linked;
         }
         if (cart && box && event.isTrusted && !pending && !used) {
@@ -248,18 +265,19 @@
             } else choices.delete(row);
             return;
         }
-        const button = event.target.closest(buttons) || event.target;
-        if (!pending && !checkout.test(label(button)) && !submit.test(label(button)) &&
-            button.id !== 'submitOrder') return;
+        const button = (pending && containsDeep(pending.button, target))
+            ? pending.button
+            : resolveActionButton(target, cart);
+        if (!pending && !button) return;
         const permit = pending;
         pending = null;
         let accepted = false;
         try {
             if (permit && event.isTrusted && event.detail === 1 && button === permit.button) {
-                const view = inspect();
+                const view = inspect(false);
                 const elapsed = Date.now() - permit.start;
-                accepted = elapsed >= 0 && elapsed < permit.ttl && view.button === button &&
-                    JSON.stringify(view.data) === permit.data;
+                accepted = elapsed >= 0 && elapsed < permit.ttl && view.checkout?.state === 'ready' &&
+                    view.button === button && JSON.stringify(view.data) === permit.data;
                 if (accepted) {
                     used = true;
                     submitter = button;
