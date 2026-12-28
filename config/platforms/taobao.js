@@ -454,6 +454,14 @@
     function status() {
         if (!document.body) return 'loading';
         const text = compact(document.body.innerText);
+        if (phase === 'result') {
+            const hasCashierFrame = [...document.querySelectorAll('iframe[src*="alipay.com"],iframe[src*="cashier"]')]
+                .some(visible);
+            const hasCashierModal = [...document.querySelectorAll('[role="dialog"],[class*="modal" i],[class*="dialog" i],[class*="cashier" i]')]
+                .some(el => visible(el) && cashierModalText.test(compact(el.innerText || '')));
+            if (hasCashierFrame || hasCashierModal || cashierScreenText.test(text))
+                return 'cashier';
+        }
         if (/安全验证|滑块验证|请完成验证|访问受限|访问过于频繁|验证码|操作频繁|风控|请稍后再试/.test(text) ||
             [...document.querySelectorAll('iframe[src*="captcha"],iframe[src*="punish"],#nocaptcha')].some(visible))
             return 'challenge';

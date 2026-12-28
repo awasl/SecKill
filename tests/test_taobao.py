@@ -141,10 +141,14 @@ class CartFixture(unittest.TestCase):
         """用调度器真实入口，按提示执行测试用户手势。测试不启动持久化浏览器。"""
         pending = list(steps)
         session = Mock(page=self.page)
+        self.browser_session = session
         scheduler = SeckillScheduler(self.task, self.adapter, SimpleNamespace(dir=None), self.bus,
                                      getattr(self, "clock", Clock()))
         self.scheduler = scheduler
         errors = []
+        auto_stop_handoff = getattr(self, "_auto_stop_handoff", False) and not any(
+            "保留浏览器" in marker for marker, _ in pending
+        )
 
         def user(event):
             if pending and pending[0][0] in event.message:
@@ -154,6 +158,8 @@ class CartFixture(unittest.TestCase):
                 except Exception as exc:
                     errors.append(exc)
                     scheduler.stop()
+            elif auto_stop_handoff and "保留浏览器" in event.message:
+                scheduler.stop()
 
         self.bus.subscribe(user)
         with patch("seckill.core.scheduler.BrowserSession", return_value=session) as browser:
@@ -378,6 +384,8 @@ class SimulatedClock:
 
 
 class ScheduledCartTest(CartFixture):
+    _auto_stop_handoff = True
+
     def setUp(self):
         super().setUp()
         self.clock = SimulatedClock()
@@ -429,14 +437,16 @@ class ScheduledCartTest(CartFixture):
             self.assertFalse(self.actions)
 
         self.assertEqual(self.scheduled(("正在复核购物车", at_target)), TaskStatus.SUCCEEDED, self.messages())
-        self.page.click("#submitOrder")
         self.assertEqual(self.actions, self.submitted)
+        self.assertIn("保留浏览器", self.messages())
+        self.assertIsNone(self.page.evaluate("() => window.secKillScheduled('any', {quickSubmit: true}, 1000)"))
         marker, = (self.home / "taobao-once").iterdir()
         self.assertEqual(marker.read_bytes(), b"")
 
     def test_dry_run(self):
         self.task.taobao_mode = "dry-run"
         self.assertEqual(self.scheduled(), TaskStatus.REHEARSED, self.messages())
+        self.assertNotIn("保留浏览器", self.messages())
         self.page.click("#submitOrder")
         self.assertEqual(self.actions, self.checkout)
         self.assertFalse(list(self.home.iterdir()))
@@ -1390,8 +1400,9 @@ class ScheduledCartTest(CartFixture):
             ("确认任务明细", self.authorize_default_address),
         )
         self.assertEqual(status, TaskStatus.SUCCEEDED, self.messages())
-        self.page.click("#submitOrder")
+        self.assertIn("保留浏览器", self.messages())
         self.assertEqual(self.actions, self.submitted)
+        self.assertIsNone(self.page.evaluate("() => window.secKillScheduled('any', {quickSubmit: true}, 1000)"))
         marker, = (self.home / "taobao-once").iterdir()
         self.assertEqual(marker.read_bytes(), b"")
 
@@ -1719,6 +1730,143 @@ class ScheduledCartTest(CartFixture):
         )
         self.assertNotIn("秘密商品", self.messages())
         self.assertEqual(self.actions, self.checkout)
+
+    def test_post_submit_challenge_popup_keeps_browser_open_and_allows_user_interaction(self):
+        self.routes[ORDER] = """<!doctype html><meta charset=utf-8>
+            <p>支付方式：支付宝 微信支付</p><p>实付款 ￥19.90</p>
+            <div class="btn--pay" id="payBtn" onclick="onPay()">立即支付</div>
+            <div id="popup" hidden>
+              <p>请完成安全验证 滑块验证</p>
+              <form id="verifyForm" onsubmit="event.preventDefault(); recordAction('user-form')">
+                <button type="submit" id="verifyBtn" onclick="recordAction('user-verify')">完成验证</button>
+              </form>
+              <button id="manualPay" onclick="recordAction('user-pay')">立即支付</button>
+            </div>
+            <script>
+            let paid = false;
+            function onPay() {
+                if (paid) return;
+                paid = true;
+                recordAction('submit');
+                document.querySelector('#popup').hidden = false;
+            }
+            </script>"""
+
+        def handle_handoff(page):
+            self.browser_session.close.assert_not_called()
+            self.assertEqual(self.actions, self.submitted)
+            self.assertIsNone(page.evaluate("() => window.secKillScheduled('any', {quickSubmit: true}, 1000)"))
+            page.click("#verifyBtn")
+            page.click("#manualPay")
+            self.assertIn(("user-verify",), self.actions)
+            self.assertIn(("user-form",), self.actions)
+            self.assertIn(("user-pay",), self.actions)
+            page.close()
+
+        status = self.drive(
+            ("标签页读取商品", self.select),
+            ("确认任务明细", self.authorize_default_address),
+            ("保留浏览器", handle_handoff),
+        )
+        self.assertEqual(status, TaskStatus.FAILED, self.messages())
+        self.assertIn("出现验证/弹窗", self.messages())
+        self.assertIn("勿重复提交", self.messages())
+        self.assertEqual(self.actions.count(("submit",)), 1)
+        self.assertEqual(len(list((self.home / "taobao-once").iterdir())), 1)
+
+    def test_post_submit_in_page_payment_modal_classified_as_cashier_and_keeps_browser_open(self):
+        self.routes[ORDER] = """<!doctype html><meta charset=utf-8>
+            <p>支付方式：支付宝</p><p>实付款 ￥19.90</p>
+            <div class="btn--pay" onclick="openCashier()">立即支付</div>
+            <div id="cashierModal" role="dialog" class="cashier-modal" hidden>
+              <p>支付宝收银台 扫码支付</p>
+              <input id="payPwd" type="password" placeholder="支付密码">
+              <button id="confirmPay" onclick="recordAction('user-confirm-pay')">立即付款</button>
+            </div>
+            <script>
+            function openCashier() {
+                recordAction('submit');
+                document.querySelector('#cashierModal').hidden = false;
+            }
+            </script>"""
+
+        def handle_cashier_handoff(page):
+            self.browser_session.close.assert_not_called()
+            self.assertEqual(self.actions, self.submitted)
+            page.fill("#payPwd", "123456")
+            page.click("#confirmPay")
+            self.assertIn(("user-confirm-pay",), self.actions)
+            self.scheduler.stop()
+
+        status = self.drive(
+            ("标签页读取商品", self.select),
+            ("确认任务明细", self.authorize_default_address),
+            ("保留浏览器", handle_cashier_handoff),
+        )
+        self.assertEqual(status, TaskStatus.FAILED, self.messages())
+        self.assertIn("支付/收银台", self.messages())
+        self.assertNotIn("登录已失效", self.messages())
+        self.assertIn("勿重复提交", self.messages())
+        self.assertEqual(self.actions.count(("submit",)), 1)
+        self.assertEqual(len(list((self.home / "taobao-once").iterdir())), 1)
+
+    def test_post_submit_receipt_and_timeout_keep_browser_open(self):
+        def close_on_receipt_handoff(page):
+            self.browser_session.close.assert_not_called()
+            self.assertEqual(self.actions, self.submitted)
+            page.close()
+
+        status = self.drive(
+            ("标签页读取商品", self.select),
+            ("确认任务明细", self.authorize_default_address),
+            ("保留浏览器", close_on_receipt_handoff),
+        )
+        self.assertEqual(status, TaskStatus.SUCCEEDED, self.messages())
+        self.assertEqual(self.actions, self.submitted)
+
+        self.setUp()
+        self.routes[ORDER] = self.routes[ORDER].replace(RECEIPT, "订单处理中")
+
+        def stop_on_timeout_handoff(page):
+            self.browser_session.close.assert_not_called()
+            self.assertEqual(self.actions, self.submitted)
+            self.scheduler.stop()
+
+        status = self.drive(
+            ("标签页读取商品", self.select),
+            ("确认任务明细", self.authorize_default_address),
+            ("保留浏览器", stop_on_timeout_handoff),
+        )
+        self.assertEqual(status, TaskStatus.FAILED, self.messages())
+        self.assertIn("结果待确认", self.messages())
+        self.assertIn("勿重复提交", self.messages())
+        self.assertEqual(self.actions, self.submitted)
+        self.assertEqual(len(list((self.home / "taobao-once").iterdir())), 1)
+
+    def test_post_checkout_challenge_stops_automation_and_keeps_browser_open(self):
+        self.routes[ORDER] = """<!doctype html><meta charset=utf-8>
+            <h1>安全验证</h1><p>请完成滑块验证</p>
+            <form id="capForm" onsubmit="event.preventDefault(); recordAction('user-cap')">
+              <button type="submit" id="capBtn">验证通过</button>
+            </form>
+            <button id="submitOrder" onclick="recordAction('submit')">提交订单</button>"""
+
+        def handle_checkout_challenge(page):
+            self.browser_session.close.assert_not_called()
+            self.assertEqual(self.actions, self.checkout)
+            page.click("#capBtn")
+            self.assertIn(("user-cap",), self.actions)
+            page.close()
+
+        status = self.drive(
+            ("标签页读取商品", self.select),
+            ("确认任务明细", self.authorize_default_address),
+            ("保留浏览器", handle_checkout_challenge),
+        )
+        self.assertEqual(status, TaskStatus.FAILED, self.messages())
+        self.assertIn("结算后出现验证/弹窗", self.messages())
+        self.assertEqual(self.actions.count(("submit",)), 0)
+        self.assertEqual(self.actions[0], self.checkout[0])
 
 
 if __name__ == "__main__":

@@ -25,6 +25,7 @@
     let submitter = null;
     let allowFormSubmitUntil = 0;
     let used = false;
+    let released = Boolean(window.__secKillReleased);
 
     function links(row) {
         return shown(row, product).filter(el => el.protocol === 'https:' &&
@@ -239,6 +240,7 @@
 
     const attachedWindows = new WeakSet();
     function handleClick(event) {
+        if (released || window.__secKillReleased) return;
         const target = event.composedPath?.()[0] || event.target;
         const direct = target.closest?.(boxes);
         // 部分页面在关联标签上处理勾选，阻止浏览器向原生复选框转发 click。
@@ -292,6 +294,7 @@
         }
     }
     function handleSubmit(event) {
+        if (released || window.__secKillReleased) return;
         if (submitter && (event.submitter === submitter || !event.submitter)) {
             submitter = null;
             allowFormSubmitUntil = 0;
@@ -312,10 +315,19 @@
     }
     attachWindow(window);
 
+    window.secKillRelease = token => {
+        if (token !== key) return false;
+        released = true;
+        used = true;
+        pending = null;
+        window.__secKillReleased = true;
+        return true;
+    };
+
     // Python 只向本任务的当前文档签发一次很短的点击许可。滚动、悬浮或鼠标按下
     // 都可能改变价格，故在官网收到 click 之前还要对照整份快照。
     window.secKillScheduled = (token, expected, ttl, allowPresaleDisabled = false) => {
-        if (token !== key || used) return null;
+        if (token !== key || used || released || window.__secKillReleased) return null;
         const view = inspect(!expected && Boolean(allowPresaleDisabled));
         if (view.error) return expected ? null : view;
         if (!expected) {
