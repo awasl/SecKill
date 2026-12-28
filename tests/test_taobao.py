@@ -1480,6 +1480,117 @@ class ScheduledCartTest(CartFixture):
         self.assertIn("收货信息与授权不一致", self.messages())
         self.assertEqual(self.actions, self.checkout)
 
+    def test_checkout_div_triggers_hidden_form_request_submit(self):
+        self.task.taobao_mode = "dry-run"
+        self.routes[CART] = self.routes[CART].replace(
+            '<button id="checkout">结算</button>',
+            '<div id="checkout" class="btn--Q3S8InIj"><span>领券结算</span></div>'
+            '<form id="J_Form" action="https://buy.taobao.com/order/confirm_order.htm" method="post"></form>',
+        ).replace(
+            "if (window.popup) window.open(url);\n    else location.href = url;",
+            "setTimeout(() => document.querySelector('#J_Form').requestSubmit(), 10);",
+        )
+
+        orig_pause = self.clock.pause
+
+        def pause_with_yield(checkout_self, seconds):
+            orig_pause(seconds)
+            checkout_self.page.wait_for_timeout(20)
+
+        def choose(panel):
+            self.page.check("#second")
+            self.page.evaluate("document.querySelector('#J_Form').requestSubmit()")
+            self.assertEqual(self.page.url, CART)
+            panel.click("#read")
+
+        with patch.object(ScheduledCheckout, "_pause", pause_with_yield):
+            status = self.drive(
+                ("标签页读取商品", choose),
+                ("确认任务明细", self.authorize_default_address),
+            )
+        self.assertEqual(status, TaskStatus.REHEARSED, self.messages())
+        self.assertIn("已点击结算，正在等待淘宝确认订单页", self.messages())
+        self.assertIn("已进入确认订单页，正在核对订单", self.messages())
+        self.assertEqual(self.actions, self.checkout)
+
+    def test_checkout_opens_noopener_popup_order_tab(self):
+        self.task.taobao_mode = "dry-run"
+        self.routes[CART] = self.routes[CART].replace(
+            "if (window.popup) window.open(url);",
+            "if (true) window.open(url, '_blank', 'noopener');",
+        )
+        orig_pause = self.clock.pause
+
+        def pause_with_yield(checkout_self, seconds):
+            orig_pause(seconds)
+            checkout_self.page.wait_for_timeout(25)
+
+        with patch.object(ScheduledCheckout, "_pause", pause_with_yield), \
+                patch.object(type(self.page), "opener", lambda _self: None):
+            status = self.drive(
+                ("标签页读取商品", self.select),
+                ("确认任务明细", self.authorize_default_address),
+            )
+        self.assertEqual(status, TaskStatus.REHEARSED, self.messages())
+        self.assertEqual(self.actions, self.checkout)
+
+    def test_modern_order_page_split_total_and_short_label(self):
+        self.task.taobao_mode = "dry-run"
+        self.routes[ORDER] = """<!doctype html><meta charset=utf-8>
+            <h2>收货地址</h2><p>默认地址 某市某路 8 号</p><p>张某 138****1234</p>
+            <article>
+              <a href="https://item.taobao.com/item.htm?id=18&skuId=22">模拟商品</a>
+              <span class="sku">规格 B</span><span class="quantity">1</span>
+            </article>
+            <p>共 1 件</p><p>包邮</p>
+            <p>实付（含运费）</p><p>￥19.90</p>
+            <div class="btn--orderSubmit" onclick="recordAction('submit')">提交订单</div>"""
+        status = self.drive(
+            ("标签页读取商品", self.select),
+            ("确认任务明细", self.authorize_default_address),
+        )
+        self.assertEqual(status, TaskStatus.REHEARSED, self.messages())
+        self.assertEqual(self.actions, self.checkout)
+
+    def test_checkout_stays_on_cart_times_out_bounded_with_diagnostic_and_logs(self):
+        self.task.taobao_mode = "dry-run"
+        self.task.timeout_seconds = 60
+        self.routes[CART] = self.routes[CART].replace(
+            "if (window.popup) window.open(url);\n    else location.href = url;",
+            "/* stayed on cart without navigating */",
+        )
+        with patch("seckill.adapters.taobao_scheduled.logger.info") as info_log, \
+                patch("seckill.adapters.taobao_scheduled.logger.warning") as warn_log:
+            status = self.drive(
+                ("标签页读取商品", self.select),
+                ("确认任务明细", self.authorize_default_address),
+            )
+        self.assertEqual(status, TaskStatus.FAILED, self.messages())
+        self.assertLess(self.clock.elapsed, 50)
+        self.assertIn("已点击结算，正在等待淘宝确认订单页", self.messages())
+        self.assertIn("页面仍停留在购物车", self.messages())
+        self.assertIn("页域 购物车，页面状态 cart，点击放行 checkout，订单标签页 0", self.messages())
+        self.assertTrue(any("已点击结算按钮" in call.args[0] for call in info_log.call_args_list))
+        self.assertTrue(any("页面仍停留在购物车" in str(call.args) for call in warn_log.call_args_list))
+        self.assertEqual(self.actions, self.checkout)
+
+    def test_order_page_unknown_layout_reports_missing_cues_diagnostic(self):
+        self.task.taobao_mode = "dry-run"
+        self.routes[ORDER] = """<!doctype html><meta charset=utf-8>
+            <h1>确认订单</h1><p>收货地址：某路 1 号</p>
+            <article><a href="https://item.taobao.com/item.htm?id=18&skuId=22">模拟商品</a></article>
+            <button id="submitOrder">提交订单</button>"""
+        status = self.drive(
+            ("标签页读取商品", self.select),
+            ("确认任务明细", self.authorize_default_address),
+        )
+        self.assertEqual(status, TaskStatus.FAILED, self.messages())
+        self.assertIn("已进入确认订单页，正在核对订单", self.messages())
+        self.assertIn("页域 订单页，页面状态 unknown，点击放行 checkout", self.messages())
+        self.assertIn("缺失项 实付款", self.messages())
+        self.assertNotIn("模拟商品", self.messages())
+        self.assertEqual(self.actions, self.checkout)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
