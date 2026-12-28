@@ -9,6 +9,7 @@ import threading
 import time
 
 from ..adapters.base import BaseAdapter, StepInterrupted
+from ..adapters.taobao import TaobaoAdapter
 from ..drivers.browser import BrowserSession
 from ..utils.logger import get_logger
 from .clock import Clock
@@ -42,6 +43,7 @@ class SeckillScheduler(threading.Thread):
         self.clock = clock
         self.stop_event = threading.Event()
         self._browser: BrowserSession | None = None
+        self.status = TaskStatus.IDLE
 
     # ------------------------------------------------------------------ 控制
 
@@ -54,6 +56,7 @@ class SeckillScheduler(threading.Thread):
         return self.stop_event.is_set()
 
     def _phase(self, status: TaskStatus, message: str) -> None:
+        self.status = status
         self.bus.emit(EventKind.PHASE, message, "info", status=status.value)
 
     # ------------------------------------------------------------------ 主流程
@@ -65,6 +68,10 @@ class SeckillScheduler(threading.Thread):
             self._phase(TaskStatus.CANCELLED, "已中止")
             self.bus.emit(EventKind.CANCELLED, "抢单已中止", "warning")
         except Exception as exc:  # noqa: BLE001 - 兜底，保证浏览器一定被关掉
+            if isinstance(self.adapter, TaobaoAdapter):
+                self._phase(TaskStatus.FAILED, "淘宝流程异常")
+                self.bus.emit(EventKind.ERROR, "请检查浏览器是否可用，若已提交请先在淘宝核对订单", "error")
+                return
             logger.exception("抢单线程异常")
             self._phase(TaskStatus.FAILED, "异常终止")
             self.bus.emit(EventKind.ERROR, f"{type(exc).__name__}: {exc}", "error")
@@ -75,6 +82,9 @@ class SeckillScheduler(threading.Thread):
 
     def _run(self) -> None:
         self.adapter.bind_stop(self._stopped)
+        if isinstance(self.adapter, TaobaoAdapter):
+            self._run_taobao(self.adapter)
+            return
 
         # ---------- 1. 准备：启动浏览器 + 登录 + 打开商品页 ----------
         self._phase(TaskStatus.PREPARING, "正在启动浏览器")
@@ -138,6 +148,25 @@ class SeckillScheduler(threading.Thread):
             self.bus.emit(EventKind.FAILURE, result.message or "抢购失败", "error")
 
     # ------------------------------------------------------------------ 细节
+
+    def _run_taobao(self, adapter: TaobaoAdapter) -> None:
+        # 登录、选购、提交均需用户在场。不能经过通用的重试、截图和接口通道。
+        if self.task.headless or not adapter.match(self.task.url) or self.task.timeout_seconds <= 0:
+            raise ValueError("淘宝任务参数无效")
+        if self.task.target_time:
+            self._phase(TaskStatus.WAITING, "等待打开淘宝")
+            if not self._wait_until(self.task.target_time):
+                raise StepInterrupted("用户中止")
+        self._phase(TaskStatus.PREPARING, "请在浏览器中完成淘宝购物车操作")
+        self._browser = BrowserSession(profile_dir=self.session_mgr.dir, standard=True)
+        self._browser.start()
+        result = adapter.checkout(self._browser, self.task)
+        if result.ok:
+            self._phase(TaskStatus.SUCCEEDED, "淘宝已确认下单")
+            self.bus.emit(EventKind.SUCCESS, result.message, "success")
+        else:
+            self._phase(TaskStatus.FAILED, "淘宝下单未确认")
+            self.bus.emit(EventKind.FAILURE, result.message, "error")
 
     def _ensure_login(self, browser: BrowserSession) -> None:
         """复用登录态；失效时才引导扫码。

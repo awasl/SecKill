@@ -1,0 +1,138 @@
+// 只校验用户在官网的操作。商品、规格、金额和订单号留在当前页面。
+(() => {
+    if (window !== top || location.protocol !== 'https:' ||
+        !['cart.taobao.com', 'buy.taobao.com', 'buy.tmall.com',
+          'trade.taobao.com', 'trade.tmall.com', 'buyertrade.taobao.com'].includes(location.host)) return;
+
+    const visible = el => el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible';
+    const disabled = el => el.closest(':disabled, [aria-disabled="true"], [class*="disabled" i]');
+    const compact = text => text.replace(/\s/g, '');
+    const checkout = /^(?:去)?结算(?:[（(]\d+[）)])?$/;
+    const submit = /^(?:提交订单|确认提交订单|确认提交)$/;
+    const receipt = /订单提交成功|下单成功|订单创建成功/;
+    const orderNumber = /订单(?:编号|号)[：:]?\d{8,}/;
+    const unavailable = /已售罄|已售完|库存不足|无货|缺货|已下架|已失效|无法购买|不可购买|暂不支持配送/;
+    const boxes = 'input[type=checkbox], [role=checkbox]';
+    const choices = new WeakMap();
+    let phase = '';
+    let checkedOut = false;
+    let submitted = false;
+
+    function controls(root) {
+        return [...root.querySelectorAll(boxes)].filter(el => !el.querySelector(boxes));
+    }
+
+    // 从单行勾选框向上找对应商品。店铺、全选或多商品容器都不能代表一行。
+    function itemFor(box) {
+        for (let row = box.parentElement; row && row !== document.body; row = row.parentElement) {
+            if (controls(row).length !== 1) return null;
+            const link = [...row.querySelectorAll('a[href]')].find(a =>
+                ['item.taobao.com', 'detail.tmall.com'].includes(a.hostname));
+            if (!link || !visible(row)) continue;
+            const qty = row.querySelector('input:not([type=checkbox]):not([type=hidden])');
+            return {
+                key: [link.href, row.innerText, qty?.value].join('\n'),
+                unavailable: disabled(box) || unavailable.test(row.innerText) || qty?.value === '0',
+            };
+        }
+        return null;
+    }
+
+    function selectionError() {
+        let selected = 0;
+        for (const box of controls(document)) {
+            if (!box.checked && box.getAttribute('aria-checked') !== 'true') continue;
+            const item = itemFor(box);
+            if (!item) {
+                // 全选、店铺级复选框可由官网联动；其余未知选中项一律拒绝。
+                if (box.closest('label')?.innerText.includes('全选') ||
+                    box.closest('[class*="shop" i], [class*="selectAll" i]')) continue;
+                return 'reselect';
+            }
+            if (item.unavailable) return 'stock';
+            if (choices.get(box) !== item.key) return 'reselect';
+            selected++;
+        }
+        // 虚拟滚动或分页可能藏有已选商品，要求官网汇总与逐行选择相符。
+        const numbers = compact(document.body.innerText).matchAll(
+            /已选(?:择)?(?:商品)?[：:]?(\d+)(?:件|个)|结算[（(](\d+)[）)]/g
+        );
+        const totals = [...numbers].map(match => Number(match[1] || match[2]));
+        if (!selected || !totals.length || totals.some(total => total !== selected)) return 'reselect';
+        return '';
+    }
+
+    function status() {
+        if (!document.body) return 'loading';
+        const text = compact(document.body.innerText);
+        if (/安全验证|滑块验证|请完成验证|访问受限|访问过于频繁/.test(text)) return 'challenge';
+        if (/请登录|请先登录|扫码登录|密码登录|登录已失效|登录已过期/.test(text) ||
+            [...document.querySelectorAll('iframe[src*="login.taobao.com"],input[type=password]')].some(visible))
+            return 'login';
+        if (phase === 'result' && /订单提交失败|下单失败|订单创建失败/.test(text)) return 'failed';
+        if (receipt.test(text) && orderNumber.test(text)) {
+            return phase === 'result' && location.host !== 'cart.taobao.com' ? 'receipt' : 'unknown';
+        }
+        if (location.host === 'cart.taobao.com') {
+            if (checkedOut && !text.includes('提交订单')) return 'loading';
+            if (/购物车(?:里|内)?(?:还是|是|为)?空(?:空如也|的)?|购物车暂无商品/.test(text)) return 'empty';
+            if (!checkedOut) {
+                const items = controls(document).map(itemFor).filter(Boolean);
+                if (items.length && items.every(item => item.unavailable)) return 'stock';
+                if (items.length && text.includes('结算')) return 'cart';
+                return 'unknown';
+            }
+        }
+        if (unavailable.test(text)) return 'stock';
+        if (/确认订单|核对订单|确认收货地址|确认订单信息/.test(text) &&
+            /商品信息|商品明细|商品清单|数量|规格/.test(text) &&
+            /(?:实付款|应付金额|实付金额|合计|需付款)[：:]?[¥￥]?\d/.test(text) &&
+            /提交订单|确认提交/.test(text)) return 'review';
+        return 'unknown';
+    }
+
+    window.secKillStatus = current => {
+        phase = current;
+        const state = status();
+        if (current === 'start' && state === 'cart') phase = 'cart';
+        if (current === 'checkout' && state === 'review') phase = 'review';
+        return state;
+    };
+
+    window.addEventListener('click', event => {
+        const target = event.target;
+        const box = target.closest(boxes);
+        if (phase === 'cart' && box && event.isTrusted) {
+            // 原生输入在 click 前改变 checked，自定义控件由站点处理 click 后更新。
+            const selecting = box.matches('input') ? box.checked : box.getAttribute('aria-checked') === 'false';
+            const item = itemFor(box);
+            if (selecting && item && !item.unavailable) choices.set(box, item.key);
+            else choices.delete(box);
+            return;
+        }
+        const button = target.closest('button, a, [role=button], #submitOrder, input[type=submit]') || target;
+        const label = compact(button.innerText || button.value || '');
+        let error;
+        let action;
+        if (checkout.test(label) && location.host === 'cart.taobao.com') {
+            action = 'checkout';
+            if (checkedOut || phase !== 'cart' || status() !== 'cart') error = 'invalid';
+            else error = selectionError();
+        } else if (submit.test(label) || button.id === 'submitOrder') {
+            action = 'submit';
+            if (submitted || !submit.test(label) || phase !== 'review' || status() !== 'review') error = 'invalid';
+        } else {
+            return;
+        }
+        if (!event.isTrusted || disabled(button) || !visible(button)) error = 'invalid';
+        if (error) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            window.secKillAction(error);
+            return;
+        }
+        if (action === 'checkout') checkedOut = true;
+        if (action === 'submit') submitted = true;
+        window.secKillAction(action);
+    }, true);
+})();

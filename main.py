@@ -15,12 +15,12 @@ def build_parser() -> argparse.ArgumentParser:
         description="配置驱动的自动化抢单工具",
     )
     parser.add_argument("--cli", action="store_true", help="无界面模式（日志输出到终端）")
-    parser.add_argument("--url", help="商品链接")
-    parser.add_argument("--platform", help="平台 id，如 jd / taobao；省略则按链接自动识别")
+    parser.add_argument("--url", help="商品链接或淘宝购物车链接")
+    parser.add_argument("--platform", help="平台 id，如 jd / taobao；单独指定 taobao 打开购物车")
     parser.add_argument("--time", help="开抢时间，格式 YYYY-MM-DD HH:MM:SS；省略则立即抢")
     parser.add_argument("--qty", type=int, default=1, help="购买数量")
     parser.add_argument("--attempts", type=int, default=60, help="最大尝试次数")
-    parser.add_argument("--timeout", type=int, default=180, help="开抢后总时限（秒）")
+    parser.add_argument("--timeout", type=int, default=180, help="总时限（秒），淘宝含登录和人工核对")
     parser.add_argument("--no-api", action="store_true", help="禁用接口直调，只走 DOM")
     parser.add_argument("--headless", action="store_true", help="无头浏览器")
     return parser

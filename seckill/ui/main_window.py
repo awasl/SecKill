@@ -145,9 +145,9 @@ class MainWindow(QMainWindow):
         item_box = QGroupBox("2. 商品信息")
         form = QFormLayout(item_box)
         self.url_edit = QLineEdit()
-        self.url_edit.setPlaceholderText("粘贴商品链接，例如 https://item.jd.com/100014219124.html")
+        self.url_edit.setPlaceholderText("粘贴商品链接，选择淘宝时留空可打开购物车")
         self.url_edit.textChanged.connect(self._auto_detect)
-        form.addRow("商品链接", self.url_edit)
+        form.addRow("商品或购物车链接", self.url_edit)
 
         self.sku_label = QLabel("—")
         self.sku_label.setStyleSheet("color:#6b7280")
@@ -270,14 +270,25 @@ class MainWindow(QMainWindow):
         self._platform = pid
         for other, btn in self.platform_buttons.items():
             btn.setChecked(other == pid)
+        cart = pid == "taobao"
+        for widget in (self.qty_spin, self.attempts_spin, self.prefer_api, self.headless_check):
+            widget.setEnabled(not cart)
+        self.start_btn.setText("打开淘宝购物车流程" if cart else "开始抢单")
+        self.schedule_check.setText("定时打开淘宝" if cart else "定时抢购（不选则立即开始）")
+        if cart:
+            self.sku_label.setText("在淘宝逐项选择规格和数量，核对金额后手动提交")
         self._refresh_session_label()
 
     def _auto_detect(self, text: str) -> None:
         pid = detect(self.adapters, text)
         if pid:
             self._pick_platform(pid)
+            if pid == "taobao":
+                return
             sku = self.adapters[pid].extract_sku(text)
             self.sku_label.setText(f"{self.adapters[pid].name}｜SKU {sku or '未识别'}")
+        elif not text and self._platform == "taobao":
+            self._pick_platform("taobao")
         else:
             self.sku_label.setText("未识别平台")
 
@@ -285,6 +296,9 @@ class MainWindow(QMainWindow):
         self.datetime_edit.setEnabled(checked)
 
     def _clear_session(self) -> None:
+        if self.scheduler and self.scheduler.is_alive():
+            QMessageBox.information(self, "提示", "请先停止任务再清除登录态")
+            return
         if not self._platform:
             QMessageBox.information(self, "提示", "请先选择平台")
             return
@@ -295,6 +309,9 @@ class MainWindow(QMainWindow):
     def _refresh_session_label(self) -> None:
         if not self._platform:
             self.session_label.setText("登录态：未知")
+            return
+        if self._platform == "taobao":
+            self.session_label.setText("登录状态以淘宝页面为准")
             return
         mgr = self.sessions[self._platform]
         last = mgr.last_login()
@@ -314,15 +331,22 @@ class MainWindow(QMainWindow):
         if self.schedule_check.isChecked():
             naive = self.datetime_edit.dateTime().toPython()
             target = naive.astimezone()  # 附本地时区，变成 aware datetime
+        cart = self._platform == "taobao"
+        url = self.url_edit.text().strip()
+        if cart and not url:
+            url = self.adapters["taobao"].meta["home"]
+        if cart != (detect(self.adapters, url) == "taobao"):
+            QMessageBox.warning(self, "参数有误", "请选择对应平台，淘宝请用 HTTPS 链接或留空进入购物车")
+            return None
         task = SeckillTask(
             platform=self._platform,
-            url=self.url_edit.text().strip(),
+            url=url,
             target_time=target,
-            quantity=self.qty_spin.value(),
-            max_attempts=self.attempts_spin.value(),
+            quantity=1 if cart else self.qty_spin.value(),
+            max_attempts=1 if cart else self.attempts_spin.value(),
             timeout_seconds=self.timeout_spin.value(),
-            prefer_api=self.prefer_api.isChecked(),
-            headless=self.headless_check.isChecked(),
+            prefer_api=not cart and self.prefer_api.isChecked(),
+            headless=not cart and self.headless_check.isChecked(),
         )
         errors = task.validate()
         if errors:
@@ -331,6 +355,8 @@ class MainWindow(QMainWindow):
         return task
 
     def _start(self) -> None:
+        if self.scheduler and self.scheduler.is_alive():
+            return
         task = self._build_task()
         if task is None:
             return
