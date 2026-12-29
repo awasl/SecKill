@@ -15,12 +15,19 @@ def build_parser() -> argparse.ArgumentParser:
         description="配置驱动的自动化抢单工具",
     )
     parser.add_argument("--cli", action="store_true", help="无界面模式（日志输出到终端）")
-    parser.add_argument("--url", help="商品链接")
-    parser.add_argument("--platform", help="平台 id，如 jd / taobao；省略则按链接自动识别")
+    parser.add_argument("--url", help="商品链接或淘宝购物车链接")
+    parser.add_argument("--platform", help="平台 id，如 jd / taobao；单独指定 taobao 打开购物车")
     parser.add_argument("--time", help="开抢时间，格式 YYYY-MM-DD HH:MM:SS；省略则立即抢")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", dest="taobao_mode", action="store_const", const="dry-run",
+                      help="淘宝定时演练，按北京时间结算核对，停在提交前")
+    mode.add_argument("--auto-submit", dest="taobao_mode", action="store_const", const="auto",
+                      help="淘宝定时提交一次，须提前在本机核对并授权（北京时间）")
+    parser.set_defaults(taobao_mode="manual")
+    parser.add_argument("--max-total", help="淘宝实付款上限（元，含运费）")
     parser.add_argument("--qty", type=int, default=1, help="购买数量")
     parser.add_argument("--attempts", type=int, default=60, help="最大尝试次数")
-    parser.add_argument("--timeout", type=int, default=180, help="开抢后总时限（秒）")
+    parser.add_argument("--timeout", type=int, default=180, help="阶段时限（秒），淘宝自动模式的倒计时单独计算")
     parser.add_argument("--no-api", action="store_true", help="禁用接口直调，只走 DOM")
     parser.add_argument("--headless", action="store_true", help="无头浏览器")
     return parser

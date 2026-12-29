@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<title>SecKill 本机核对</title>
+<style>
+  body { max-width: 42rem; margin: 5vh auto; padding: 1rem; font: 16px/1.6 system-ui; color: #182c41; }
+  label, input { display: block; margin-bottom: 1rem; }
+  input { width: 100%; box-sizing: border-box; font: inherit; padding: .5rem; }
+  button { padding: .6rem 1.2rem; font: inherit; border: 1px solid #6c7f90; background: white;
+           border-radius: .4rem; cursor: pointer; }
+  #confirm { background: #16568c; color: white; }
+  #confirm.auto { background: #ae340f; }
+  button:disabled { opacity: .5; cursor: default; }
+  #summary { white-space: pre-wrap; overflow-wrap: anywhere; border-left: .25rem solid #16568c; padding-left: 1rem; }
+  #hint { color: #934218; }
+  #expiry { color: #546577; font-size: .9rem; }
+</style>
+<h1>SecKill 本机核对</h1>
+<p id="summary"></p>
+<p id="hint" role="status">请在购物车取消预选，核对规格和实际数量后逐行勾选。数量正确时无需增减，限购提示仅表示上限。</p>
+<p id="expiry"></p>
+<button id="read">读取所选商品</button>
+<section hidden>
+  <p>到点将严格复核购物车所选商品并点击结算，进入确认订单页后直接定位立即支付/立即结算/提交按钮（默认使用淘宝账号默认收货地址；若读出实付款且超上限仍会拦截，进入收银台或密码/扫码弹窗立即停止）。</p>
+  <label>寄送至（可选，默认留空）<input id="address" autocomplete="off" spellcheck="false" placeholder="默认留空，直接使用淘宝默认收货地址"></label>
+  <label>收货人（可选，默认留空）<input id="recipient" autocomplete="off" spellcheck="false" placeholder="默认留空，直接使用淘宝默认收货地址"></label>
+  <button id="confirm"></button>
+</section>
+<button id="cancel">取消任务</button>
+<script>
+  const get = id => document.getElementById(id);
+  let decision = {state: 'select'};
+  get('read').onclick = event => {
+      if (!event.isTrusted || decision.state !== 'select') return;
+      get('read').disabled = true;
+      get('hint').textContent = '正在读取购物车…';
+      decision = {state: 'read'};
+  };
+  function retryRead(message) {
+      if (decision.state !== 'read') return false;
+      decision = {state: 'select'};
+      get('hint').textContent = message;
+      get('read').disabled = false;
+      return true;
+  }
+  function poll({prepare, countdown}) {
+      if (prepare !== null && ['select', 'read', 'review'].includes(decision.state))
+          get('expiry').textContent = '准备时间剩余 ' + prepare + ' 秒，超时将停止任务并关闭专用窗口。';
+      if (countdown !== null && decision.state === 'authorized')
+          get('hint').textContent = '距离自动结算还有 ' + countdown + ' 秒，可取消本次任务。';
+      return decision;
+  }
+  function review({summary, auto}) {
+      if (decision.state !== 'read') return;
+      get('summary').textContent = summary;
+      get('read').hidden = true;
+      get('hint').textContent = auto ? '授权后到点将自动结算并提交一次真实订单。付款由您自行完成。'
+          : '演练会进入淘宝确认订单页，核对完成即停止。';
+      get('confirm').textContent = auto ? '授权本次定时自动提交一次' : '开始演练，不提交';
+      get('confirm').classList.toggle('auto', auto);
+      document.querySelector('section').hidden = false;
+      decision = {state: 'review'};
+  }
+  get('confirm').onclick = event => {
+      if (!event.isTrusted || decision.state !== 'review' || event.detail > 1) return;
+      const address = get('address').value.trim().replace(/\s+/g, ' ');
+      const recipient = get('recipient').value.trim().replace(/\s+/g, ' ');
+      document.querySelector('section').hidden = true;
+      get('expiry').textContent = '';
+      get('hint').textContent = '正在核对，请保持电脑唤醒并联网。';
+      decision = {state: 'authorized', address, recipient};
+  };
+  get('cancel').onclick = event => {
+      if (!event.isTrusted) return;
+      decision = {state: 'cancel'};
+      get('hint').textContent = '正在取消任务…';
+  };
+</script>
+</html>

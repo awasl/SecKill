@@ -45,6 +45,7 @@ class BaseAdapter(ABC):
         self.api_cfg = config.get("api", {}) or {}
         self.dom_cfg = config.get("dom", {}) or {}
         self._stop: Callable[[], bool] | None = None
+        self._stop_reason_getter: Callable[[], str] | None = None
 
     @classmethod
     def from_yaml(cls, path: str | Path, bus: EventBus) -> "BaseAdapter":
@@ -53,9 +54,17 @@ class BaseAdapter(ABC):
 
     # ------------------------------------------------------------------ 绑定
 
-    def bind_stop(self, stop_check: Callable[[], bool]) -> None:
-        """注入「是否已被用户中止」的检查函数，每一步都会问一次。"""
+    def bind_stop(
+        self,
+        stop_check: Callable[[], bool],
+        stop_reason: Callable[[], str] | None = None,
+    ) -> None:
+        """注入「是否已被用户中止」的检查函数及可选的脱敏停止来源。"""
         self._stop = stop_check
+        self._stop_reason_getter = stop_reason
+
+    def stop_reason(self) -> str:
+        return self._stop_reason_getter() if self._stop_reason_getter else ""
 
     def _check_stop(self) -> None:
         if self._stop and self._stop():

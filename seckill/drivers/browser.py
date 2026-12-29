@@ -43,11 +43,13 @@ class BrowserSession:
         locale: str = "zh-CN",
         timezone_id: str = "Asia/Shanghai",
         viewport: dict[str, int] | None = None,
+        standard: bool = False,
     ) -> None:
         self.profile_dir = Path(profile_dir)
         self.headless = headless
         self.channel = channel
-        self.args = list(args)
+        self.standard = standard
+        self.args = [] if standard else list(args)
         self.locale = locale
         self.timezone_id = timezone_id
         self.viewport = viewport or {"width": 1280, "height": 900}
@@ -67,7 +69,7 @@ class BrowserSession:
             locale=self.locale,
             timezone_id=self.timezone_id,
             viewport=self.viewport,
-            ignore_https_errors=True,
+            ignore_https_errors=not self.standard,
         )
         if self.channel:
             kwargs["channel"] = self.channel
@@ -83,7 +85,8 @@ class BrowserSession:
             self._context = self._pw.chromium.launch_persistent_context(**kwargs)
             used = "bundled chromium"
 
-        self._context.add_init_script(_STEALTH_SCRIPT)
+        if not self.standard:
+            self._context.add_init_script(_STEALTH_SCRIPT)
         self.page = self._context.pages[0] if self._context.pages else self._context.new_page()
         logger.info("浏览器已启动（%s），profile=%s", used, self.profile_dir)
         return self.page

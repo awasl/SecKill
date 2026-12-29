@@ -48,6 +48,8 @@ def load_adapters(config_dir: str | Path, bus: EventBus) -> dict[str, BaseAdapte
 
 def detect(adapters: dict[str, BaseAdapter], url: str) -> str:
     """根据商品链接猜平台，猜不出返回空串。"""
+    if "taobao" in adapters and adapters["taobao"].match(url):
+        return "taobao"
     for platform_id, adapter in adapters.items():
         if adapter.match(url):
             return platform_id

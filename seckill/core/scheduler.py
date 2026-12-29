@@ -9,6 +9,7 @@ import threading
 import time
 
 from ..adapters.base import BaseAdapter, StepInterrupted
+from ..adapters.taobao import TaobaoAdapter
 from ..drivers.browser import BrowserSession
 from ..utils.logger import get_logger
 from .clock import Clock
@@ -21,6 +22,11 @@ logger = get_logger(__name__)
 
 #: 提前多少秒进入「临战」状态（此时开始高频倒计时）
 FINAL_STRETCH = 5.0
+#: 倒计时超过该时长时，临开抢前自动执行一次静默低延迟 NTP 复校
+_PRESYNC_MIN_COUNTDOWN = 180.0
+#: 静默复校触发窗口（距目标时间 60–105 秒）
+_PRESYNC_WINDOW_MIN = 60.0
+_PRESYNC_WINDOW_MAX = 105.0
 
 
 class SeckillScheduler(threading.Thread):
@@ -41,19 +47,31 @@ class SeckillScheduler(threading.Thread):
         self.bus = bus
         self.clock = clock
         self.stop_event = threading.Event()
+        self._stop_reason = ""
         self._browser: BrowserSession | None = None
+        self.status = TaskStatus.IDLE
 
     # ------------------------------------------------------------------ 控制
 
-    def stop(self) -> None:
+    def stop(self, reason: str = "manual") -> None:
+        allowed = {"ui-stop", "ui-close", "sigint", "manual"}
+        safe_reason = reason if reason in allowed else "manual"
+        labels = {
+            "ui-stop": "界面停止按钮",
+            "ui-close": "关闭主窗口",
+            "sigint": "终端中断信号",
+            "manual": "外部停止调用",
+        }
         if not self.stop_event.is_set():
-            self.bus.log("收到停止指令，正在收尾…", "warning")
+            self._stop_reason = safe_reason
+            self.bus.log(f"收到停止指令（来源 {labels[safe_reason]}），正在收尾…", "warning")
         self.stop_event.set()
 
     def _stopped(self) -> bool:
         return self.stop_event.is_set()
 
     def _phase(self, status: TaskStatus, message: str) -> None:
+        self.status = status
         self.bus.emit(EventKind.PHASE, message, "info", status=status.value)
 
     # ------------------------------------------------------------------ 主流程
@@ -62,9 +80,15 @@ class SeckillScheduler(threading.Thread):
         try:
             self._run()
         except StepInterrupted:
+            logger.info("抢单任务已中止（platform=%s）", self.task.platform)
             self._phase(TaskStatus.CANCELLED, "已中止")
             self.bus.emit(EventKind.CANCELLED, "抢单已中止", "warning")
         except Exception as exc:  # noqa: BLE001 - 兜底，保证浏览器一定被关掉
+            if isinstance(self.adapter, TaobaoAdapter):
+                logger.warning("淘宝流程异常终止（%s）", type(exc).__name__)
+                self._phase(TaskStatus.FAILED, "淘宝流程异常")
+                self.bus.emit(EventKind.ERROR, "请检查浏览器是否可用，若已提交请先在淘宝核对订单", "error")
+                return
             logger.exception("抢单线程异常")
             self._phase(TaskStatus.FAILED, "异常终止")
             self.bus.emit(EventKind.ERROR, f"{type(exc).__name__}: {exc}", "error")
@@ -74,7 +98,10 @@ class SeckillScheduler(threading.Thread):
                 self._browser = None
 
     def _run(self) -> None:
-        self.adapter.bind_stop(self._stopped)
+        self.adapter.bind_stop(self._stopped, lambda: self._stop_reason)
+        if isinstance(self.adapter, TaobaoAdapter):
+            self._run_taobao(self.adapter)
+            return
 
         # ---------- 1. 准备：启动浏览器 + 登录 + 打开商品页 ----------
         self._phase(TaskStatus.PREPARING, "正在启动浏览器")
@@ -139,6 +166,47 @@ class SeckillScheduler(threading.Thread):
 
     # ------------------------------------------------------------------ 细节
 
+    def _run_taobao(self, adapter: TaobaoAdapter) -> None:
+        # 淘宝任务只走可见浏览器，不进入通用重试、截图和接口通道。
+        if self.task.headless or not adapter.match(self.task.url) or self.task.timeout_seconds <= 0:
+            raise ValueError("淘宝任务参数无效")
+        scheduled = self.task.taobao_mode != "manual"
+        if scheduled:
+            errors = self.task.validate()
+            if not errors and self.clock.seconds_until(self.task.target_time) <= 0:
+                errors.append("北京时间已过，请重新设置")
+            if not errors and not adapter.is_cart(self.task.url):
+                errors.append("定时任务请直接使用淘宝购物车链接或留空")
+            if errors:
+                self._phase(TaskStatus.FAILED, "定时任务参数有误")
+                self.bus.emit(EventKind.FAILURE, "；".join(errors), "error")
+                return
+        elif self.task.target_time:
+            self._phase(TaskStatus.WAITING, "等待打开淘宝")
+            if not self._wait_until(self.task.target_time):
+                raise StepInterrupted("用户中止")
+        logger.info("淘宝任务启动（mode=%s，timeout=%ss）", self.task.taobao_mode, self.task.timeout_seconds)
+        self._phase(TaskStatus.PREPARING, "请在浏览器中完成淘宝购物车操作")
+        self._browser = BrowserSession(profile_dir=self.session_mgr.dir, standard=True)
+        self._browser.start()
+        if scheduled:
+            from ..adapters.taobao_scheduled import ScheduledCheckout
+
+            result = ScheduledCheckout(adapter, self._browser.page, self.task, self.clock, self._phase).run()
+        else:
+            result = adapter.checkout(self._browser, self.task)
+        if result.detail.get("rehearsed"):
+            logger.info("淘宝定时演练通过：%s", result.message)
+            self._phase(TaskStatus.REHEARSED, result.message)
+        elif result.ok:
+            logger.info("淘宝任务成功：%s", result.message)
+            self._phase(TaskStatus.SUCCEEDED, "淘宝已确认下单")
+            self.bus.emit(EventKind.SUCCESS, result.message, "success")
+        else:
+            logger.warning("淘宝任务未确认：%s", result.message)
+            self._phase(TaskStatus.FAILED, "淘宝下单未确认")
+            self.bus.emit(EventKind.FAILURE, result.message, "error")
+
     def _ensure_login(self, browser: BrowserSession) -> None:
         """复用登录态；失效时才引导扫码。
 
@@ -192,11 +260,54 @@ class SeckillScheduler(threading.Thread):
     def _wait_until(self, target) -> bool:
         """等到目标时刻。返回 False 表示被中止。"""
         last_emit = 0.0
+        initial_remain = self.clock.seconds_until(target)
+        presync_eligible = (
+            initial_remain > _PRESYNC_MIN_COUNTDOWN
+            and isinstance(self.clock, Clock)
+        )
+        presync_started = False
+        presync_done = threading.Event()
+        presync_holder: list[object] = []
+
+        def _bg_presync() -> None:
+            try:
+                presync_holder.append(self.clock.probe_ntp())
+            except Exception:  # noqa: BLE001 - 静默复校失败不影响倒计时
+                pass
+            finally:
+                presync_done.set()
+
+        presync_applied = False
         while not self._stopped():
+            if presync_started and not presync_applied and presync_done.is_set():
+                presync_applied = True
+                if presync_holder:
+                    res = presync_holder[0]
+                    updated, delta = self.clock.apply_resync(res, prefer_better=True)
+                    if updated:
+                        logger.info(
+                            "临开抢静默 NTP 复校已更新：%s 偏移 %+.1f ms（变化 %+.1f ms）往返 %.1f ms",
+                            res.source, res.offset_ms, delta * 1000, res.rtt_ms,
+                        )
+                        self.bus.emit(EventKind.CLOCK, str(res), "success")
+                    else:
+                        logger.info(
+                            "临开抢静默 NTP 复校未更新，沿用当前时钟（源 %s 往返 %.1f ms）",
+                            res.source or "none", res.rtt_ms,
+                        )
+
             remain = self.clock.seconds_until(target)
             if remain <= 0:
                 self.bus.emit(EventKind.COUNTDOWN, "", "info", seconds=0.0)
                 return True
+
+            if (
+                presync_eligible
+                and not presync_started
+                and _PRESYNC_WINDOW_MIN <= remain <= _PRESYNC_WINDOW_MAX
+            ):
+                presync_started = True
+                threading.Thread(target=_bg_presync, daemon=True, name="clock-presync").start()
 
             now = time.monotonic()
             if now - last_emit >= 0.05:
