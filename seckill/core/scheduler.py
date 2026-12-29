@@ -47,14 +47,24 @@ class SeckillScheduler(threading.Thread):
         self.bus = bus
         self.clock = clock
         self.stop_event = threading.Event()
+        self._stop_reason = ""
         self._browser: BrowserSession | None = None
         self.status = TaskStatus.IDLE
 
     # ------------------------------------------------------------------ 控制
 
-    def stop(self) -> None:
+    def stop(self, reason: str = "manual") -> None:
+        allowed = {"ui-stop", "ui-close", "sigint", "manual"}
+        safe_reason = reason if reason in allowed else "manual"
+        labels = {
+            "ui-stop": "界面停止按钮",
+            "ui-close": "关闭主窗口",
+            "sigint": "终端中断信号",
+            "manual": "外部停止调用",
+        }
         if not self.stop_event.is_set():
-            self.bus.log("收到停止指令，正在收尾…", "warning")
+            self._stop_reason = safe_reason
+            self.bus.log(f"收到停止指令（来源 {labels[safe_reason]}），正在收尾…", "warning")
         self.stop_event.set()
 
     def _stopped(self) -> bool:
@@ -88,7 +98,7 @@ class SeckillScheduler(threading.Thread):
                 self._browser = None
 
     def _run(self) -> None:
-        self.adapter.bind_stop(self._stopped)
+        self.adapter.bind_stop(self._stopped, lambda: self._stop_reason)
         if isinstance(self.adapter, TaobaoAdapter):
             self._run_taobao(self.adapter)
             return

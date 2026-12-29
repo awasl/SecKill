@@ -118,7 +118,7 @@ def run_cli(args: argparse.Namespace, adapters, bus: EventBus, clock: Clock) -> 
 
     def on_sigint(_sig: int, _frame: object) -> None:
         print("\n收到中断信号，正在停止…")
-        scheduler.stop()
+        scheduler.stop("sigint")
 
     signal.signal(signal.SIGINT, on_sigint)
     scheduler.start()
@@ -127,7 +127,7 @@ def run_cli(args: argparse.Namespace, adapters, bus: EventBus, clock: Clock) -> 
         while scheduler.is_alive():
             time.sleep(0.2)
     except KeyboardInterrupt:
-        scheduler.stop()
+        scheduler.stop("sigint")
         scheduler.join(timeout=10)
 
     if platform == "taobao":

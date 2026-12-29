@@ -429,7 +429,7 @@ class MainWindow(QMainWindow):
 
     def _stop(self) -> None:
         if self.scheduler and self.scheduler.is_alive():
-            self.scheduler.stop()
+            self.scheduler.stop("ui-stop")
             self.stop_btn.setEnabled(False)
             self.stop_btn.setText("停止中…")
         else:
@@ -529,7 +529,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: Any) -> None:  # noqa: N802 - Qt 的命名约定
         if self.scheduler and self.scheduler.is_alive():
-            self.scheduler.stop()
+            self.scheduler.stop("ui-close")
             self.scheduler.join(timeout=5)
         self.bridge.dispose()
         super().closeEvent(event)

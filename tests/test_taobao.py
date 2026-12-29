@@ -2123,6 +2123,268 @@ class ScheduledCartTest(CartFixture):
         self.assertEqual(self.actions, self.checkout)
         self.assertFalse(list(self.home.iterdir()))
 
+    def test_post_submit_transient_congestion_clears_to_receipt_and_submits_once(self):
+        """提交后闪现明确拥堵提示时不误判风控，保持观察并在提示消失后识别成功回执，全程仅提交一次。"""
+        self.routes[ORDER] = """<!doctype html><meta charset=utf-8>
+            <p>支付方式：支付宝</p><p>实付款 ￥19.90</p>
+            <div class="btn--pay" onclick="onSubmit()">立即支付</div>
+            <div id="toast" hidden>网络拥堵，请稍后再试（敏感内部详情 XYZ999）</div>
+            <section></section>
+            <script>
+            function onSubmit() {
+                recordAction('submit');
+                document.querySelector('#toast').hidden = false;
+            }
+            window.showReceipt = () => {
+                document.querySelector('#toast').hidden = true;
+                document.querySelector('section').innerText = '""" + RECEIPT + """';
+            };
+            </script>"""
+        orig_pause = self.clock.pause
+        cleared = {"done": False}
+
+        def clear_after_two_polls(checkout_self, seconds):
+            orig_pause(seconds)
+            if checkout_self.phase == "result" and not cleared["done"] and self.clock.elapsed >= 20.5:
+                cleared["done"] = True
+                checkout_self.page.evaluate("window.showReceipt()")
+
+        with patch.object(ScheduledCheckout, "_pause", clear_after_two_polls):
+            status = self.drive(
+                ("标签页读取商品", self.select),
+                ("确认任务明细", self.authorize_default_address),
+            )
+        self.assertEqual(status, TaskStatus.SUCCEEDED, self.messages())
+        self.assertEqual(self.actions, self.submitted)
+        self.assertEqual(self.actions.count(("submit",)), 1)
+        self.assertEqual(len(list((self.home / "taobao-once").iterdir())), 1)
+        self.assertIn("明确拥堵提示", self.messages())
+        self.assertIn("不自动重试提交", self.messages())
+        self.assertNotIn("安全验证", self.messages())
+        self.assertNotIn("XYZ999", self.messages())
+
+    def test_post_submit_transient_retry_later_does_not_claim_risk_and_hands_off_to_cashier(self):
+        """通用「请稍后再试」不据此断定风控或拥堵来源，随后出现收银台时不被提示遮蔽且立即人工接管。"""
+        self.routes[ORDER] = """<!doctype html><meta charset=utf-8>
+            <p>支付方式：支付宝</p><p>实付款 ￥19.90</p>
+            <div class="btn--pay" onclick="onSubmit()">立即支付</div>
+            <div id="toast" hidden>请稍后再试</div>
+            <div id="cashier" role="dialog" class="cashier-modal" hidden>
+              <p>支付宝收银台 扫码支付</p>
+              <button id="manualPay" onclick="recordAction('user-pay')">立即付款</button>
+            </div>
+            <script>
+            function onSubmit() {
+                recordAction('submit');
+                document.querySelector('#toast').hidden = false;
+            }
+            window.openCashier = () => {
+                document.querySelector('#cashier').hidden = false;
+            };
+            </script>"""
+        orig_pause = self.clock.pause
+        opened = {"done": False}
+
+        def open_cashier_while_toast_present(checkout_self, seconds):
+            orig_pause(seconds)
+            if checkout_self.phase == "result" and not opened["done"] and self.clock.elapsed >= 20.25:
+                opened["done"] = True
+                checkout_self.page.evaluate("window.openCashier()")
+
+        def handle_handoff(page):
+            self.browser_session.close.assert_not_called()
+            page.click("#manualPay")
+            self.assertIn(("user-pay",), self.actions)
+            self.scheduler.stop("ui-stop")
+
+        with patch.object(ScheduledCheckout, "_pause", open_cashier_while_toast_present):
+            status = self.drive(
+                ("标签页读取商品", self.select),
+                ("确认任务明细", self.authorize_default_address),
+                ("保留浏览器", handle_handoff),
+            )
+        self.assertEqual(status, TaskStatus.FAILED, self.messages())
+        self.assertIn("通用稍后重试提示（不据此断定风控或拥堵来源）", self.messages())
+        self.assertNotIn("明确拥堵提示", self.messages())
+        self.assertNotIn("安全验证", self.messages())
+        self.assertIn("支付/收银台", self.messages())
+        self.assertIn("界面停止按钮", self.messages())
+        self.assertEqual(self.actions.count(("submit",)), 1)
+        self.assertEqual(len(list((self.home / "taobao-once").iterdir())), 1)
+
+    def test_post_submit_transient_busy_then_explicit_failure_not_masked(self):
+        """系统繁忙后转为明确失败（含「请稍后再试」后缀）时不被短暂提示遮蔽，保窗人工接管且只提交一次。"""
+        self.routes[ORDER] = """<!doctype html><meta charset=utf-8>
+            <p>支付方式：支付宝</p><p>实付款 ￥19.90</p>
+            <div class="btn--pay" onclick="onSubmit()">立即支付</div>
+            <div id="msg"></div>
+            <script>
+            function onSubmit() {
+                recordAction('submit');
+                document.querySelector('#msg').innerText = '系统繁忙，请稍后再试';
+            }
+            window.showFail = () => {
+                document.querySelector('#msg').innerText = '下单失败，请稍后再试';
+            };
+            </script>"""
+        orig_pause = self.clock.pause
+        failed = {"done": False}
+
+        def show_failure_later(checkout_self, seconds):
+            orig_pause(seconds)
+            if checkout_self.phase == "result" and not failed["done"] and self.clock.elapsed >= 20.25:
+                failed["done"] = True
+                checkout_self.page.evaluate("window.showFail()")
+
+        with patch.object(ScheduledCheckout, "_pause", show_failure_later):
+            status = self.drive(
+                ("标签页读取商品", self.select),
+                ("确认任务明细", self.authorize_default_address),
+            )
+        self.assertEqual(status, TaskStatus.FAILED, self.messages())
+        self.assertIn("系统或网络繁忙提示", self.messages())
+        self.assertIn("命中下单失败文案", self.messages())
+        self.assertIn("保留浏览器", self.messages())
+        self.assertIn("勿重复提交", self.messages())
+        self.assertEqual(self.actions, self.submitted)
+        self.assertEqual(len(list((self.home / "taobao-once").iterdir())), 1)
+
+    def test_post_submit_persistent_congestion_and_vanished_rate_limit_timeout_keep_browser_open(self):
+        """持续拥堵超时及瞬时限流提示消失后超时，均准确说明原因并保窗交还用户，严禁重复提交。"""
+        # 1. 持续拥堵直至等待时限结束
+        self.routes[ORDER] = """<!doctype html><meta charset=utf-8>
+            <p>支付方式：支付宝</p><p>实付款 ￥19.90</p>
+            <div class="btn--pay" onclick="onSubmit()">立即支付</div>
+            <div id="toast" hidden>前方拥挤，网络拥堵</div>
+            <script>
+            function onSubmit() {
+                recordAction('submit');
+                document.querySelector('#toast').hidden = false;
+            }
+            </script>"""
+        status = self.drive(
+            ("标签页读取商品", self.select),
+            ("确认任务明细", self.authorize_default_address),
+        )
+        self.assertEqual(status, TaskStatus.FAILED, self.messages())
+        self.assertIn("持续出现明确拥堵提示", self.messages())
+        self.assertIn("尚未确认订单", self.messages())
+        self.assertIn("保留浏览器", self.messages())
+        self.assertIn("勿重复提交", self.messages())
+        self.assertEqual(self.actions, self.submitted)
+        self.assertEqual(len(list((self.home / "taobao-once").iterdir())), 1)
+
+        # 2. 瞬时访问频繁/限流提示消失后仍无回执，直至等待时限结束
+        self.setUp()
+        self.routes[ORDER] = """<!doctype html><meta charset=utf-8>
+            <p>支付方式：支付宝</p><p>实付款 ￥19.90</p>
+            <div class="btn--pay" onclick="onSubmit()">立即支付</div>
+            <div id="toast" hidden>访问过于频繁，请稍后再试</div>
+            <script>
+            function onSubmit() {
+                recordAction('submit');
+                document.querySelector('#toast').hidden = false;
+            }
+            window.clearToast = () => { document.querySelector('#toast').hidden = true; };
+            </script>"""
+        orig_pause = self.clock.pause
+        cleared = {"done": False}
+
+        def vanish_rate_limit(checkout_self, seconds):
+            orig_pause(seconds)
+            if checkout_self.phase == "result" and not cleared["done"] and self.clock.elapsed >= 20.5:
+                cleared["done"] = True
+                checkout_self.page.evaluate("window.clearToast()")
+
+        with patch.object(ScheduledCheckout, "_pause", vanish_rate_limit):
+            status = self.drive(
+                ("标签页读取商品", self.select),
+                ("确认任务明细", self.authorize_default_address),
+            )
+        self.assertEqual(status, TaskStatus.FAILED, self.messages())
+        self.assertIn("曾出现短暂访问频繁或限流提示", self.messages())
+        self.assertIn("结果待确认", self.messages())
+        self.assertIn("保留浏览器", self.messages())
+        self.assertEqual(self.actions, self.submitted)
+        self.assertEqual(len(list((self.home / "taobao-once").iterdir())), 1)
+
+    def test_post_submit_congestion_overlaid_with_real_verification_hands_off_immediately(self):
+        """拥堵提示与真正安全验证控件叠加出现时，验证优先级更高并立即解除门控交还人工。"""
+        self.routes[ORDER] = """<!doctype html><meta charset=utf-8>
+            <p>支付方式：支付宝</p><p>实付款 ￥19.90</p>
+            <div class="btn--pay" onclick="onSubmit()">立即支付</div>
+            <div id="overlay" hidden>
+              <p>网络拥堵，请稍后再试</p>
+              <div id="nocaptcha" style="width:120px;height:40px">
+                <button id="solveCap" onclick="recordAction('user-solve')">完成滑块</button>
+              </div>
+            </div>
+            <script>
+            function onSubmit() {
+                recordAction('submit');
+                document.querySelector('#overlay').hidden = false;
+            }
+            </script>"""
+
+        def handle_overlay(page):
+            self.browser_session.close.assert_not_called()
+            page.click("#solveCap")
+            self.assertIn(("user-solve",), self.actions)
+            self.scheduler.stop("ui-close")
+
+        status = self.drive(
+            ("标签页读取商品", self.select),
+            ("确认任务明细", self.authorize_default_address),
+            ("保留浏览器", handle_overlay),
+        )
+        self.assertEqual(status, TaskStatus.FAILED, self.messages())
+        self.assertIn("出现验证/弹窗", self.messages())
+        self.assertIn("命中可见验证控件", self.messages())
+        self.assertIn("关闭主窗口", self.messages())
+        self.assertEqual(self.actions.count(("submit",)), 1)
+        self.assertEqual(len(list((self.home / "taobao-once").iterdir())), 1)
+
+    def test_post_submit_hold_logs_stop_reason_host_transition_and_local_click_distinction(self):
+        """保窗接管期间只读记录页域切换与停止来源，日志准确区分本地放行点击与订单确认。"""
+        cashier = "https://cashier.alipay.com/pay"
+        self.routes[cashier] = "<!doctype html><meta charset=utf-8><h1>支付宝收银台</h1>"
+        self.routes[ORDER] = """<!doctype html><meta charset=utf-8>
+            <p>支付方式：支付宝</p><p>实付款 ￥19.90</p>
+            <div class="btn--pay" onclick="onSubmit()">立即支付</div>
+            <div id="cap" hidden><p>请完成安全验证</p></div>
+            <script>
+            function onSubmit() {
+                recordAction('submit');
+                document.querySelector('#cap').hidden = false;
+            }
+            </script>"""
+        def hold_then_stop(page):
+            page.goto(cashier)
+
+        orig_hold_pause = ScheduledCheckout._hold_pause
+
+        def stop_after_observe(checkout_self, seconds):
+            self.scheduler.stop("ui-stop")
+            orig_hold_pause(checkout_self, 0.01)
+
+        with patch("seckill.adapters.taobao_scheduled.logger.info") as info_log, \
+                patch.object(ScheduledCheckout, "_hold_pause", stop_after_observe):
+            status = self.drive(
+                ("标签页读取商品", self.select),
+                ("确认任务明细", self.authorize_default_address),
+                ("保留浏览器", hold_then_stop),
+            )
+        self.assertEqual(status, TaskStatus.FAILED, self.messages())
+        self.assertEqual(self.actions, self.submitted)
+        rendered_logs = "\n".join(
+            call.args[0] % call.args[1:] if len(call.args) > 1 else str(call.args[0])
+            for call in info_log.call_args_list
+        )
+        self.assertIn("本地放行点击 accepted=submit，尚未确认订单", rendered_logs)
+        self.assertIn("原因 命中安全验证文案", rendered_logs)
+        self.assertIn("收到停止指令（来源 界面停止按钮）", rendered_logs)
+        self.assertIn("浏览器保留期间页域变化：订单页 -> 收银台", rendered_logs)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

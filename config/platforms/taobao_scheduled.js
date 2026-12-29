@@ -24,6 +24,7 @@
     let selectionChanged = false;
     let submitter = null;
     let allowFormSubmitUntil = 0;
+    let submittedFormObserved = false;
     let used = false;
     let released = Boolean(window.__secKillReleased);
 
@@ -368,10 +369,12 @@
         if (submitter && (event.submitter === submitter || !event.submitter)) {
             submitter = null;
             allowFormSubmitUntil = 0;
+            submittedFormObserved = true;
             return;
         }
         if (used && allowFormSubmitUntil && Date.now() <= allowFormSubmitUntil) {
             allowFormSubmitUntil = 0;
+            submittedFormObserved = true;
             return;
         }
         event.preventDefault();
@@ -400,11 +403,17 @@
         return true;
     };
 
+    const baseStatusInfo = window.secKillStatusInfo;
+    window.secKillStatusInfo = current => {
+        const info = baseStatusInfo ? baseStatusInfo(current) : {state: status(), reason: 'unknown'};
+        return {...info, formSubmitted: Boolean(submittedFormObserved)};
+    };
+
     // 合并到点复核购物车、登录态校验、结算按钮定位、点击许可签发与坐标计算为单次往返。
     window.secKillCartReady = (token, expected, ttl) => {
         if (token !== key || !cart || used || released || window.__secKillReleased) return null;
         const det = statusDetail('waiting');
-        if (det.state !== 'cart') return {state: det.state};
+        if (det.state !== 'cart') return {state: det.state, reason: det.reason || 'unknown'};
         if (!isLoggedInDom()) return {state: 'cart', loggedIn: false};
         const raw = readCart();
         if (raw.error) return {state: 'cart', loggedIn: true, ...raw};
@@ -440,7 +449,7 @@
     window.secKillReviewProbe = (token, currentPhase, allowArm, ttl, limitCents) => {
         if (token !== key || cart || used || released || window.__secKillReleased) return null;
         const det = statusDetail(currentPhase || 'checkout');
-        if (det.state !== 'review') return {state: det.state};
+        if (det.state !== 'review') return {state: det.state, reason: det.reason || 'unknown'};
         const found = det.foundSubmit || locateSubmitButton(false);
         const checkoutInfo = buildCheckoutInfo(found);
         if (found.state !== 'ready') {

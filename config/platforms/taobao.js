@@ -75,6 +75,11 @@
     const submitSub = /^(?:[（(](?:\d+|(?:实付|共|含运费)?[¥￥]?\d[\d,]*(?:\.\d{1,2})?元?)[）)]|\d+件|共\d+件|(?:实付|共|含运费)?[¥￥]\d[\d,]*(?:\.\d{1,2})?元?)$/;
     const cashierModalText = /支付宝收银台|收银台|扫码支付|扫一扫付款|支付密码|输入密码|确认支付密码|刷脸支付/;
     const cashierScreenText = /支付宝收银台|扫码支付|扫一扫付款|支付密码|输入支付密码|确认支付密码|刷脸支付/;
+    const verifyChallengeText = /安全验证|滑块验证|请完成验证|验证码|风控/;
+    const congestionNoticeText = /网络拥堵|拥堵|前方拥挤|拥挤|排队人数过多|抢购人数过多|购买人数过多|当前访问人数过多/;
+    const busyNoticeText = /系统繁忙|服务器繁忙|服务繁忙|当前繁忙|系统开小差|网络繁忙|网络异常|网络开小差/;
+    const rateLimitNoticeText = /访问受限|访问过于频繁|操作频繁|请求过于频繁|操作过于频繁|限流/;
+    const retryLaterNoticeText = /请稍后再试|稍后再试|请稍后重试|稍后重试/;
     const orderConfirmHosts = ['buy.taobao.com', 'buy.tmall.com'];
     const receipt = /^(?:订单提交成功|下单成功|订单创建成功)[！!。]?(?:订单(?:编号|号)[：:]?\d{8,})?$/;
     const orderNumber = /订单(?:编号|号)[：:]?\d{8,}/;
@@ -479,56 +484,91 @@
         return '';
     }
 
+    function classifyBusyReason(text) {
+        if (congestionNoticeText.test(text)) return 'congestion-text';
+        if (busyNoticeText.test(text)) return 'busy-text';
+        if (rateLimitNoticeText.test(text)) return 'rate-limit-text';
+        if (retryLaterNoticeText.test(text)) return 'retry-later-text';
+        return '';
+    }
+
     function statusDetail(currentPhase = null) {
         if (currentPhase !== null) phase = currentPhase;
-        if (!document.body) return {state: 'loading', foundSubmit: null};
+        if (!document.body) return {state: 'loading', reason: 'loading', foundSubmit: null};
         const text = compact(document.body.innerText);
+        // 1. 提交后支付/收银台最高优先，不被短暂拥堵或稍后重试提示遮蔽。
         if (phase === 'result') {
             const hasCashierFrame = [...document.querySelectorAll('iframe[src*="alipay.com"],iframe[src*="cashier"]')]
                 .some(visible);
+            if (hasCashierFrame) return {state: 'cashier', reason: 'cashier-frame', foundSubmit: null};
             const hasCashierModal = [...document.querySelectorAll('[role="dialog"],[class*="modal" i],[class*="dialog" i],[class*="cashier" i]')]
                 .some(el => visible(el) && cashierModalText.test(compact(el.innerText || '')));
-            if (hasCashierFrame || hasCashierModal || cashierScreenText.test(text))
-                return {state: 'cashier', foundSubmit: null};
+            if (hasCashierModal) return {state: 'cashier', reason: 'cashier-modal', foundSubmit: null};
+            if (cashierScreenText.test(text))
+                return {state: 'cashier', reason: 'cashier-screen', foundSubmit: null};
         }
-        if (/安全验证|滑块验证|请完成验证|访问受限|访问过于频繁|验证码|操作频繁|风控|请稍后再试/.test(text) ||
-            [...document.querySelectorAll('iframe[src*="captcha"],iframe[src*="punish"],#nocaptcha')].some(visible))
-            return {state: 'challenge', foundSubmit: null};
-        if (/请(?:先|重新)?登[录陆]|未登录|扫码登录|密码登录|登录已?(?:失效|过期|超时)/.test(text) ||
-            [...document.querySelectorAll('iframe[src*="login.taobao.com"],input[type=password]')].some(visible))
-            return {state: 'login', foundSubmit: null};
+        // 2. 真正的安全验证（验证 DOM 或明确安全验证/风控文案），始终高于拥堵/繁忙/稍后重试提示。
+        if ([...document.querySelectorAll('iframe[src*="captcha"],iframe[src*="punish"],#nocaptcha')].some(visible))
+            return {state: 'challenge', reason: 'captcha-dom', foundSubmit: null};
+        if (verifyChallengeText.test(text))
+            return {state: 'challenge', reason: 'verify-text', foundSubmit: null};
+        // 3. 登录失效。
+        if ([...document.querySelectorAll('iframe[src*="login.taobao.com"],input[type=password]')].some(visible))
+            return {state: 'login', reason: 'login-dom', foundSubmit: null};
+        if (/请(?:先|重新)?登[录陆]|未登录|扫码登录|密码登录|登录已?(?:失效|过期|超时)/.test(text))
+            return {state: 'login', reason: 'login-text', foundSubmit: null};
+        // 4. 提交后明确失败文案，不被「请稍后再试」等提示遮蔽。
         if (phase === 'result' && /订单提交失败|下单失败|订单创建失败/.test(text))
-            return {state: 'failed', foundSubmit: null};
+            return {state: 'failed', reason: 'order-failed-text', foundSubmit: null};
+        // 5. 提交后明确成功回执与订单号，不被残留的拥堵/稍后重试提示遮蔽。
         if (orderNumber.test(text)) {
             // 只认本次提交之后出现的回执，不从帮助文案或历史列表推断成功。
             const confirmation = document.body.innerText.split('\n').some(line => receipt.test(compact(line)));
             if (phase === 'result' && confirmation && location.host !== 'cart.taobao.com' &&
-                !/历史订单|订单列表|全部订单/.test(text)) return {state: 'receipt', foundSubmit: null};
-            return {state: 'unknown', foundSubmit: null};
+                !/历史订单|订单列表|全部订单/.test(text))
+                return {state: 'receipt', reason: 'order-receipt', foundSubmit: null};
+            if (phase !== 'result') return {state: 'unknown', reason: 'unknown', foundSubmit: null};
         }
         if (location.host === 'cart.taobao.com') {
-            if (checkedOut && !text.includes('提交订单')) return {state: 'loading', foundSubmit: null};
+            if (checkedOut && !text.includes('提交订单'))
+                return {state: 'loading', reason: 'loading', foundSubmit: null};
             if (/购物车(?:里|内)?(?:还是|是|为)?空(?:空如也|的)?|购物车暂无商品/.test(text))
-                return {state: 'empty', foundSubmit: null};
+                return {state: 'empty', reason: 'unknown', foundSubmit: null};
             if (!checkedOut) {
                 const items = controls(document).map(itemFor).filter(Boolean);
                 if (items.length && items.every(item => item.unavailable))
-                    return {state: 'stock', foundSubmit: null};
+                    return {state: 'stock', reason: 'unavailable-text', foundSubmit: null};
                 if (items.length && (text.includes('结算') || locateCartCheckout().state !== 'missing'))
-                    return {state: 'cart', foundSubmit: null};
-                return {state: 'unknown', foundSubmit: null};
+                    return {state: 'cart', reason: 'none', foundSubmit: null};
+                const busyReason = classifyBusyReason(text);
+                if (busyReason) return {state: 'busy', reason: busyReason, foundSubmit: null};
+                return {state: 'unknown', reason: 'unknown', foundSubmit: null};
             }
         }
-        if (unavailable.test(text)) return {state: 'stock', foundSubmit: null};
+        if (unavailable.test(text)) return {state: 'stock', reason: 'unavailable-text', foundSubmit: null};
+        const busyReason = classifyBusyReason(text);
+        if (phase === 'result') {
+            if (busyReason) return {state: 'busy', reason: busyReason, foundSubmit: null};
+            return {state: 'unknown', reason: 'awaiting-result', foundSubmit: null};
+        }
         const checks = reviewChecks(text, false);
         if (installScheduled) {
-            if (!checks.submitCue) return {state: 'unknown', foundSubmit: checks.foundSubmit};
-            return {state: 'review', foundSubmit: checks.foundSubmit};
+            if (!checks.submitCue) {
+                if (busyReason) return {state: 'busy', reason: busyReason, foundSubmit: checks.foundSubmit};
+                return {state: 'unknown', reason: 'unknown', foundSubmit: checks.foundSubmit};
+            }
+            return {state: 'review', reason: 'none', foundSubmit: checks.foundSubmit};
         }
-        if (!checks.amount || !checks.header || !checks.item || !checks.submitCue)
-            return {state: 'unknown', foundSubmit: checks.foundSubmit};
+        if (!checks.amount || !checks.header || !checks.item || !checks.submitCue) {
+            if (busyReason) return {state: 'busy', reason: busyReason, foundSubmit: checks.foundSubmit};
+            return {state: 'unknown', reason: 'unknown', foundSubmit: checks.foundSubmit};
+        }
         if (!reviewedAmount) reviewedAmount = checks.amount;
-        return {state: reviewedAmount === checks.amount ? 'review' : 'changed', foundSubmit: checks.foundSubmit};
+        return {
+            state: reviewedAmount === checks.amount ? 'review' : 'changed',
+            reason: reviewedAmount === checks.amount ? 'none' : 'unknown',
+            foundSubmit: checks.foundSubmit,
+        };
     }
 
     function status() {
@@ -576,12 +616,14 @@
         };
     };
 
-    window.secKillStatus = current => {
-        const state = statusDetail(current).state;
-        if (current === 'start' && state === 'cart') phase = 'cart';
-        if (current === 'checkout' && state === 'review') phase = 'review';
-        return state;
+    window.secKillStatusInfo = current => {
+        const det = statusDetail(current);
+        if (current === 'start' && det.state === 'cart') phase = 'cart';
+        if (current === 'checkout' && det.state === 'review') phase = 'review';
+        return {state: det.state, reason: det.reason || 'unknown', formSubmitted: false};
     };
+
+    window.secKillStatus = current => window.secKillStatusInfo(current).state;
 
     if (installScheduled) {
         installScheduled({visible, disabled, disabledReason, compact, checkout, submit, boxes,

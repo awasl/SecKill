@@ -17,7 +17,7 @@ from ..core.models import BEIJING, OrderResult, SeckillTask, TaskStatus, parse_l
 from ..utils.logger import get_logger
 from ..utils.paths import data_dir, resource_dir
 from .base import StepInterrupted
-from .taobao import _CartCheckout, _host, _install_script, _ORDERS, _UNCERTAIN, TaobaoAdapter
+from .taobao import _CartCheckout, _host, _install_script, _LOGIN, _ORDERS, _UNCERTAIN, TaobaoAdapter
 
 logger = get_logger(__name__)
 _RESOURCES = resource_dir() / "config/platforms"
@@ -31,6 +31,82 @@ _REVIEW_FAST_WINDOW = 4.0
 _REVIEW_FAST_INTERVAL = 0.02
 _REVIEW_MED_WINDOW = 8.0
 _REVIEW_SLOW_WINDOW = 12.0
+_RECEIPT_POLL_INTERVAL = 0.25
+_CASHIER_HOSTS = {"cashier.alipay.com", "excashier.alipay.com", "pay.taobao.com"}
+_STATUS_REASON_LABELS = {
+    "url-marker": "URL 命中验证特征",
+    "captcha-dom": "命中可见验证控件",
+    "verify-text": "命中安全验证文案",
+    "congestion-text": "明确拥堵提示",
+    "busy-text": "系统或网络繁忙提示",
+    "rate-limit-text": "访问频繁或限流提示",
+    "retry-later-text": "通用稍后重试提示（不据此断定风控或拥堵来源）",
+    "cashier-host": "跳转支付收银台域名",
+    "cashier-frame": "出现支付收银台框架",
+    "cashier-modal": "出现支付收银台弹窗",
+    "cashier-screen": "命中收银台页面文案",
+    "login-host": "跳转登录页域名",
+    "login-dom": "出现登录框或密码输入",
+    "login-text": "命中登录失效文案",
+    "order-failed-text": "命中下单失败文案",
+    "unavailable-text": "命中失效或无货文案",
+    "order-receipt": "命中下单成功回执与订单号",
+    "awaiting-result": "等待回执",
+    "loading": "页面加载中",
+    "unknown": "状态未明",
+}
+_SAFE_STATE_LABELS = {
+    "cart": "购物车",
+    "loading": "加载中",
+    "unknown": "等待结果",
+    "review": "确认订单页就绪",
+    "busy": "短暂提示",
+    "challenge": "安全验证",
+    "cashier": "支付/收银台",
+    "receipt": "订单回执",
+    "failed": "下单失败",
+    "stock": "失效/无货",
+    "login": "登录失效",
+    "product": "商品页",
+    "home": "首页",
+}
+_STOP_REASON_LABELS = {
+    "ui-stop": "界面停止按钮",
+    "ui-close": "关闭主窗口",
+    "sigint": "终端中断信号",
+    "manual": "外部停止调用",
+}
+
+
+def _reason_label(reason: Any) -> str:
+    if isinstance(reason, str) and reason in _STATUS_REASON_LABELS:
+        return _STATUS_REASON_LABELS[reason]
+    return "状态未明"
+
+
+def _safe_state_label(state: Any) -> str:
+    if isinstance(state, str) and state in _SAFE_STATE_LABELS:
+        return _SAFE_STATE_LABELS[state]
+    return "其他状态"
+
+
+def _stop_reason_label(reason: Any) -> str:
+    if isinstance(reason, str) and reason in _STOP_REASON_LABELS:
+        return _STOP_REASON_LABELS[reason]
+    return "外部停止调用"
+
+
+def _host_label(adapter: TaobaoAdapter, url: str) -> str:
+    host = _host(url)
+    if adapter.is_cart(url):
+        return "购物车"
+    if host in _ORDERS:
+        return "订单页"
+    if host in _CASHIER_HOSTS:
+        return "收银台"
+    if host in _LOGIN:
+        return "登录页"
+    return "其他页"
 
 
 def _review_poll_interval(elapsed: float) -> float:
@@ -219,6 +295,9 @@ class ScheduledCheckout(_CartCheckout):
         self.last_tick = self.started
         self.initial_remaining = self.clock.seconds_until(self.target)
         self.deadline = self.started + self.timeout
+        self._last_result_busy_reason = ""
+        self._seen_result_busy_reasons: list[str] = []
+        self._result_busy_cleared = False
 
     def _pause(self, seconds: float) -> None:
         self.page.wait_for_timeout(seconds * 1000)
@@ -264,13 +343,18 @@ class ScheduledCheckout(_CartCheckout):
     def _hold_browser_for_user(self, phase_message: str, log_message: str) -> None:
         """停止全部自动化操作并保持浏览器打开，直至本人关闭浏览器或点击停止。"""
         self._release_browser_control()
+        last_host = ""
+        with contextlib.suppress(Error):
+            if not self.page.is_closed():
+                last_host = _host_label(self.adapter, self.page.url)
         logger.info("%s", log_message)
         self.set_phase(TaskStatus.FIRING, phase_message)
         self.bus.log(log_message, "warning")
         context = self.page.context
         while True:
             if self._is_stopped():
-                logger.info("收到停止指令，结束浏览器保留并收尾")
+                stop_label = _stop_reason_label(self.adapter.stop_reason())
+                logger.info("收到停止指令（来源 %s），结束浏览器保留并收尾", stop_label)
                 return
             try:
                 open_pages = [p for p in context.pages if not p.is_closed() and p != self.panel]
@@ -280,6 +364,13 @@ class ScheduledCheckout(_CartCheckout):
             if not open_pages:
                 logger.info("浏览器页面已全部关闭，结束保留等待")
                 return
+            with contextlib.suppress(Error):
+                active = self.page if not self.page.is_closed() else open_pages[-1]
+                cur_host = _host_label(self.adapter, active.url)
+                if cur_host != last_host:
+                    if last_host:
+                        logger.info("浏览器保留期间页域变化：%s -> %s", last_host, cur_host)
+                    last_host = cur_host
             try:
                 self._hold_pause(0.3)
             except Error:
@@ -690,28 +781,25 @@ class ScheduledCheckout(_CartCheckout):
             else:
                 handle.click(timeout=ttl, no_wait_after=True)
         if action == "checkout":
-            logger.info("淘宝已点击结算按钮（accepted=%s），等待确认订单页", self.accepted or "pending")
+            logger.info("淘宝已点击结算按钮（本地放行点击 accepted=%s），等待确认订单页", self.accepted or "pending")
             self.set_phase(TaskStatus.FIRING, "已点击结算，正在等待淘宝确认订单页")
         elif action == "submit":
-            logger.info("淘宝已点击提交订单按钮（accepted=%s）", self.accepted or "pending")
-            self.set_phase(TaskStatus.FIRING, "已点击提交订单，等待淘宝回执")
+            logger.info("淘宝已点击提交订单按钮（本地放行点击 accepted=%s，尚未确认订单）", self.accepted or "pending")
+            self.set_phase(TaskStatus.FIRING, "已点击提交订单（仅本地放行点击，等待订单确认）")
 
-    def _review_wait_diagnostic(self, state: str) -> str:
+    def _review_wait_diagnostic(self, state: str, reason: str = "") -> str:
         host = _host(self.page.url)
-        if self.adapter.is_cart(self.page.url):
-            host_label = "购物车"
-        elif host in _ORDERS:
-            host_label = "订单页"
-        else:
-            host_label = "其他页"
+        host_label = _host_label(self.adapter, self.page.url)
         order_tabs = sum(1 for p in self.page.context.pages if _host(p.url) in _ORDERS)
-        safe_state = state if state in {"cart", "loading", "unknown", "review", "product", "home"} else "other"
+        safe_state = state if state in {"cart", "loading", "unknown", "review", "busy", "product", "home"} else "other"
         parts = [
             f"页域 {host_label}",
             f"页面状态 {safe_state}",
             f"点击放行 {self.accepted or 'none'}",
             f"订单标签页 {order_tabs if order_tabs < 10 else '10+'}",
         ]
+        if safe_state == "busy" and reason in _STATUS_REASON_LABELS:
+            parts.append(f"原因 {_reason_label(reason)}")
         if host in _ORDERS and safe_state == "unknown":
             try:
                 raw_diag = self.page.evaluate("() => window.secKillReviewDiagnostic?.() || null")
@@ -734,6 +822,8 @@ class ScheduledCheckout(_CartCheckout):
         entered_order = False
         decision_checked_on_order = False
         last_state = "loading"
+        last_reason = "loading"
+        last_busy_logged = ""
         fatal = {
             "login": "淘宝登录已失效，请重新登录",
             "empty": "购物车为空",
@@ -744,7 +834,7 @@ class ScheduledCheckout(_CartCheckout):
         while True:
             now = monotonic()
             if now >= review_deadline:
-                diag = self._review_wait_diagnostic(last_state)
+                diag = self._review_wait_diagnostic(last_state, last_reason)
                 if self.adapter.is_cart(self.page.url):
                     raise _Halt(f"等待确认订单页超时，页面仍停留在购物车，定时任务已停止。{diag}")
                 raise _Halt(f"等待确认订单页就绪超时或页面结构变化，定时任务已停止。{diag}")
@@ -759,6 +849,7 @@ class ScheduledCheckout(_CartCheckout):
                 if len(order_pages) > 1:
                     raise _Halt("存在多个淘宝订单页，无法确定本次结算页面")
             probe = None
+            reason = "unknown"
             if on_order:
                 if not entered_order:
                     entered_order = True
@@ -770,6 +861,7 @@ class ScheduledCheckout(_CartCheckout):
                         raise _Halt("授权已失效")
                 if any(marker in self.page.url for marker in self.adapter.meta["block_markers"]):
                     state = "challenge"
+                    reason = "url-marker"
                 else:
                     has_other_order = any(
                         p != self.page and _host(p.url) in _ORDERS for p in self.page.context.pages
@@ -778,7 +870,7 @@ class ScheduledCheckout(_CartCheckout):
                     ttl = int(min(1.5, max(0.0, self.deadline - monotonic())) * 1000)
                     try:
                         raw_probe = self.page.evaluate(
-                            "args => window.secKillReviewProbe?.(...args) || {state: 'loading'}",
+                            "args => window.secKillReviewProbe?.(...args) || {state: 'loading', reason: 'loading'}",
                             [self.key, self.phase, allow_arm, ttl, self.limit],
                         )
                     except Error:
@@ -788,24 +880,38 @@ class ScheduledCheckout(_CartCheckout):
                     if isinstance(raw_probe, dict):
                         probe = raw_probe
                         state = raw_probe.get("state", "loading")
+                        reason = raw_probe.get("reason", "unknown") if isinstance(raw_probe.get("reason"), str) else "unknown"
                     else:
                         state = "loading"
+                        reason = "loading"
             else:
                 try:
-                    state = self._status()
+                    info = self._status_info()
+                    state = info["state"]
+                    reason = info["reason"]
                 except Error:
                     if self.page.is_closed():
                         raise
                     state = "loading"
+                    reason = "loading"
+            host_label = _host_label(self.adapter, self.page.url)
             if state == "challenge":
-                msg = "结算后页面出现安全验证/弹窗，已停止自动操作并保留浏览器。请在浏览器中手动处理，完成后关闭浏览器或点击「停止」"
+                reason_text = _reason_label(reason)
+                msg = (
+                    f"结算后页面出现安全验证/弹窗（原因 {reason_text}，页域 {host_label}），"
+                    "已停止自动操作并保留浏览器。请在浏览器中手动处理，完成后关闭浏览器或点击「停止」"
+                )
                 raise _ManualHandoff(
                     OrderResult(False, "dom", "结算后页面出现安全验证，已交由本人手动处理"),
                     "结算后出现验证/弹窗，已停止自动操作并保留浏览器",
                     msg,
                 )
             if state == "cashier":
-                msg = "结算后页面已进入支付/收银台，已停止自动操作并保留浏览器。请在浏览器中手动核对，完成后关闭浏览器或点击「停止」"
+                reason_text = _reason_label(reason)
+                msg = (
+                    f"结算后页面已进入支付/收银台（原因 {reason_text}，页域 {host_label}），"
+                    "已停止自动操作并保留浏览器。请在浏览器中手动核对，完成后关闭浏览器或点击「停止」"
+                )
                 raise _ManualHandoff(
                     OrderResult(False, "dom", "结算后意外进入收银台，已交由本人手动核对"),
                     "结算后进入支付/收银台，已停止自动操作并保留浏览器",
@@ -813,7 +919,20 @@ class ScheduledCheckout(_CartCheckout):
                 )
             if state in fatal:
                 raise _Halt(fatal[state])
+            if state == "busy" and reason != last_busy_logged:
+                last_busy_logged = reason
+                logger.info(
+                    "结算后等待确认订单页期间检测到短暂提示（原因 %s，页域 %s），继续在等待窗口内只读观察",
+                    _reason_label(reason), host_label,
+                )
+            elif state != "busy" and last_busy_logged:
+                logger.info(
+                    "结算后短暂提示已消失（当前状态 %s，页域 %s）",
+                    _safe_state_label(state), host_label,
+                )
+                last_busy_logged = ""
             last_state = state
+            last_reason = reason
             if state == "review" and self.accepted == "checkout" and on_order:
                 break
             wait = min(_review_poll_interval(monotonic() - review_started), max(0.0, review_deadline - monotonic()))
@@ -856,52 +975,143 @@ class ScheduledCheckout(_CartCheckout):
 
     def _receipt(self) -> OrderResult:
         self.phase = "result"
-        self._hint("已尝试提交一次，请勿重复操作，正在等待淘宝回执")
-        cashier_hosts = {"cashier.alipay.com", "excashier.alipay.com", "pay.taobao.com"}
+        self._last_result_busy_reason = ""
+        self._seen_result_busy_reasons = []
+        self._result_busy_cleared = False
+        self._hint("已尝试提交（仅本地放行点击一次，尚未确认订单），请勿重复操作，正在只读观察淘宝回执")
+        last_observed: tuple[str, str, str] | None = None
+        form_logged = False
         while True:
             self._tick()
             with contextlib.suppress(Error):
                 for page in self.page.context.pages:
-                    if not page.is_closed() and _host(page.url) in cashier_hosts:
+                    if not page.is_closed() and _host(page.url) in _CASHIER_HOSTS:
                         self.page = page
                         break
             try:
-                state = self._status()
+                info = self._status_info()
+                state = info["state"]
+                reason = info["reason"]
+                form_submitted = bool(info.get("formSubmitted"))
             except Error:
                 if self.page.is_closed():
                     raise
                 state = "loading"
+                reason = "loading"
+                form_submitted = False
+            host_label = _host_label(self.adapter, self.page.url)
+            if form_submitted and not form_logged:
+                form_logged = True
+                logger.info("提交后观测到放行的表单提交事件（页域 %s）", host_label)
+            observed = (state, reason, host_label)
+            if observed != last_observed:
+                prev_state = last_observed[0] if last_observed else ""
+                logger.info(
+                    "提交后页面状态变化：状态 %s，原因 %s，页域 %s",
+                    _safe_state_label(state), _reason_label(reason), host_label,
+                )
+                if prev_state == "busy" and state != "busy":
+                    self._result_busy_cleared = True
+                    self._last_result_busy_reason = ""
+                    logger.info(
+                        "提交后短暂提示已消失，当前状态 %s（原因 %s，页域 %s）",
+                        _safe_state_label(state), _reason_label(reason), host_label,
+                    )
+                last_observed = observed
+
+            if state == "busy" and self.accepted == "submit":
+                if reason not in self._seen_result_busy_reasons:
+                    self._seen_result_busy_reasons.append(reason)
+                if self._last_result_busy_reason != reason:
+                    self._last_result_busy_reason = reason
+                    self._result_busy_cleared = False
+                    reason_text = _reason_label(reason)
+                    self.set_phase(
+                        TaskStatus.FIRING,
+                        f"已本地放行提交点击（尚未确认订单），检测到{reason_text}，继续只读观察",
+                    )
+                    self._hint(
+                        f"已本地放行提交点击（尚未确认订单），页面出现{reason_text}（页域 {host_label}），"
+                        "保持窗口并在等待时限内继续只读观察，不自动重试提交"
+                    )
+                wait = min(_RECEIPT_POLL_INTERVAL, max(0.0, self.deadline - monotonic()))
+                if wait > 0:
+                    self._pause(wait)
+                continue
+
             if state == "receipt" and self.accepted == "submit":
                 result = self._advance(state)
+                suffix = "（此前短暂提示已消失）" if self._seen_result_busy_reasons else ""
                 self._hold_browser_for_user(
                     "淘宝已确认下单，已停止自动操作并保留浏览器，请自行核对并付款",
-                    "淘宝已显示下单成功和订单号，已停止自动操作并保留浏览器。请在浏览器中自行核对并付款，完成后关闭浏览器或点击「停止」",
+                    f"淘宝已显示下单成功和订单号{suffix}（原因 {_reason_label(reason)}，页域 {host_label}），"
+                    "已停止自动操作并保留浏览器。请在浏览器中自行核对并付款，完成后关闭浏览器或点击「停止」",
                 )
                 return result
             if state == "challenge" and self.accepted == "submit":
-                msg = "已点击提交，页面出现安全验证/弹窗，已停止自动操作并保留浏览器。请在浏览器中手动处理验证并核对订单（勿重复提交），完成后关闭浏览器或点击「停止」"
+                reason_text = _reason_label(reason)
+                msg = (
+                    f"已本地放行提交点击（尚未确认订单），页面出现安全验证/弹窗（原因 {reason_text}，页域 {host_label}），"
+                    "已停止自动操作并保留浏览器。请在浏览器中手动处理验证并核对订单（勿重复提交），完成后关闭浏览器或点击「停止」"
+                )
                 raise _ManualHandoff(
                     OrderResult(False, "dom", _UNCERTAIN),
-                    "已提交，页面出现验证/弹窗，已停止自动操作并保留浏览器",
+                    "已放行提交点击，页面出现验证/弹窗（未确认订单），已停止自动操作并保留浏览器",
                     msg,
                 )
             if state == "cashier" and self.accepted == "submit":
-                msg = "已点击提交，页面进入支付/收银台，已停止自动操作并保留浏览器。请在浏览器中手动核对并付款，完成后关闭浏览器或点击「停止」"
+                reason_text = _reason_label(reason)
+                msg = (
+                    f"已本地放行提交点击（尚未确认订单），页面进入支付/收银台（原因 {reason_text}，页域 {host_label}），"
+                    "已停止自动操作并保留浏览器。请在浏览器中手动核对并付款，完成后关闭浏览器或点击「停止」"
+                )
                 raise _ManualHandoff(
                     OrderResult(False, "dom", _UNCERTAIN),
-                    "已提交，页面进入支付/收银台，已停止自动操作并保留浏览器",
+                    "已放行提交点击，页面进入支付/收银台（未确认订单），已停止自动操作并保留浏览器",
                     msg,
                 )
             if state in {"login", "stock", "failed"} and self.accepted == "submit":
-                msg = f"已点击提交，页面进入 {state} 状态，已停止自动操作并保留浏览器。请在浏览器中核对订单（勿重复提交），完成后关闭浏览器或点击「停止」"
+                reason_text = _reason_label(reason)
+                state_text = _safe_state_label(state)
+                msg = (
+                    f"已本地放行提交点击（尚未确认订单），页面进入 {state_text} 状态（原因 {reason_text}，页域 {host_label}），"
+                    "已停止自动操作并保留浏览器。请在浏览器中核对订单（勿重复提交），完成后关闭浏览器或点击「停止」"
+                )
                 raise _ManualHandoff(
                     OrderResult(False, "dom", _UNCERTAIN),
-                    "已提交，状态待确认，已停止自动操作并保留浏览器",
+                    f"已放行提交点击，检测到{state_text}（未确认订单），已停止自动操作并保留浏览器",
                     msg,
                 )
             if state in {"cashier", "challenge", "login", "stock", "failed"}:
                 raise _Halt(_UNCERTAIN)
-            self._pause(0.5)
+            wait = min(_RECEIPT_POLL_INTERVAL, max(0.0, self.deadline - monotonic()))
+            if wait > 0:
+                self._pause(wait)
+
+    def _timeout_handoff_messages(self) -> tuple[str, str]:
+        host_label = "其他页"
+        with contextlib.suppress(Error):
+            if not self.page.is_closed():
+                host_label = _host_label(self.adapter, self.page.url)
+        if self._last_result_busy_reason:
+            label = _reason_label(self._last_result_busy_reason)
+            return (
+                f"已尝试提交，页面持续出现{label}，结果待确认，已停止自动操作并保留浏览器",
+                f"已本地放行提交点击一次（尚未确认订单），等待回执超时且页面持续出现{label}（页域 {host_label}），"
+                "已停止自动操作并保留浏览器。请在「我的淘宝」核对订单（勿重复提交），完成后关闭浏览器或点击「停止」",
+            )
+        if self._seen_result_busy_reasons:
+            labels = "、".join(_reason_label(r) for r in self._seen_result_busy_reasons)
+            return (
+                f"已尝试提交，期间曾出现短暂{labels}，结果待确认，已停止自动操作并保留浏览器",
+                f"已本地放行提交点击一次（尚未确认订单），期间曾出现短暂{labels}随后消失，等待回执结束仍未确认订单"
+                f"（页域 {host_label}），已停止自动操作并保留浏览器。请在「我的淘宝」核对订单（勿重复提交），完成后关闭浏览器或点击「停止」",
+            )
+        return (
+            "已尝试提交，结果待确认，已停止自动操作并保留浏览器",
+            f"已本地放行提交点击一次（尚未确认订单），等待回执结束仍未确认订单（页域 {host_label}），"
+            "已停止自动操作并保留浏览器。请在「我的淘宝」核对订单（勿重复提交），完成后关闭浏览器或点击「停止」",
+        )
 
     def run(self) -> OrderResult:
         context = self.page.context
@@ -932,10 +1142,8 @@ class ScheduledCheckout(_CartCheckout):
         except (StepInterrupted, _Halt, Error) as exc:
             if self.phase in {"submit", "result"}:
                 if self.accepted == "submit" and not isinstance(exc, StepInterrupted) and not self._is_stopped():
-                    self._hold_browser_for_user(
-                        "已尝试提交，结果待确认，已停止自动操作并保留浏览器",
-                        "已尝试提交一次，等待回执结束，已停止自动操作并保留浏览器。请在浏览器中核对订单（勿重复提交），完成后关闭浏览器或点击「停止」",
-                    )
+                    phase_msg, log_msg = self._timeout_handoff_messages()
+                    self._hold_browser_for_user(phase_msg, log_msg)
                 return OrderResult(False, "dom", _UNCERTAIN)
             if isinstance(exc, StepInterrupted):
                 logger.info("淘宝定时任务已中止（phase=%s）", self.phase)

@@ -112,23 +112,37 @@ class _CartCheckout:
         elif action == "invalid" and self.phase != "result":
             self._hint("操作已拦截。请检查页面、登录状态和已选商品，等待当前步骤就绪。")
 
-    def _status(self) -> str:
+    def _status_info(self) -> dict[str, Any]:
         host = _host(self.page.url)
         if not host:
-            return "unknown"
+            return {"state": "unknown", "reason": "unknown", "formSubmitted": False}
         if any(marker in self.page.url for marker in self.adapter.meta["block_markers"]):
-            return "challenge"
+            return {"state": "challenge", "reason": "url-marker", "formSubmitted": False}
         if host in _LOGIN:
-            return "login"
+            return {"state": "login", "reason": "login-host", "formSubmitted": False}
         if host in {"cashier.alipay.com", "excashier.alipay.com", "pay.taobao.com"}:
-            return "cashier"
+            return {"state": "cashier", "reason": "cashier-host", "formSubmitted": False}
         if host == _CART or host in _ORDERS:
-            return self.page.evaluate("phase => window.secKillStatus?.(phase) || 'loading'", self.phase)
+            raw = self.page.evaluate(
+                "phase => window.secKillStatusInfo?.(phase) || "
+                "{state: window.secKillStatus?.(phase) || 'loading', reason: 'loading', formSubmitted: false}",
+                self.phase,
+            )
+            if isinstance(raw, dict):
+                return {
+                    "state": raw.get("state") if isinstance(raw.get("state"), str) else "loading",
+                    "reason": raw.get("reason") if isinstance(raw.get("reason"), str) else "unknown",
+                    "formSubmitted": bool(raw.get("formSubmitted")),
+                }
+            return {"state": "loading", "reason": "loading", "formSubmitted": False}
         if self.phase == "start" and host in self.adapter.meta["match"]:
-            return "product"
+            return {"state": "product", "reason": "none", "formSubmitted": False}
         if host == "www.taobao.com" and not self.returned_to_cart and self.adapter.is_logged_in(self.page):
-            return "home"
-        return "unknown"
+            return {"state": "home", "reason": "none", "formSubmitted": False}
+        return {"state": "unknown", "reason": "unknown", "formSubmitted": False}
+
+    def _status(self) -> str:
+        return self._status_info()["state"]
 
     def _follow_popup(self) -> bool:
         if self.phase == "start":
@@ -156,11 +170,15 @@ class _CartCheckout:
                 self._hint("已进入收银台，请在淘宝中自行核对订单和支付状态，勿重复提交。")
             if status == "challenge":
                 self._hint("提交后出现安全验证，请在官网处理并核对订单，勿重复提交。")
+            if status == "busy":
+                self._hint("提交后页面出现拥堵/繁忙或稍后重试提示，请观察页面结果，勿重复提交。")
             if status in {"failed", "stock", "login"}:
                 return OrderResult(False, "dom", "提交后页面提示异常。" + _UNCERTAIN)
             return None
         if status == "challenge":
             self._hint("页面需要安全验证，请您在官方页面处理")
+        elif status == "busy":
+            self._hint("页面出现拥堵/繁忙或稍后重试提示，请等待页面恢复后操作")
         elif status == "login":
             if self.phase != "start":
                 return OrderResult(False, "dom", "登录已失效，请重新登录并重新核对购物车")
