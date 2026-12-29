@@ -1,6 +1,6 @@
 // 只读官网显示的商品行、订单汇总和收货信息。无法唯一识别时拒绝操作。
 (({visible, disabled, compact, checkout, submit, boxes, controls, rowFor, itemFor, status,
-   containsDeep, locateCartCheckout, locateSubmitButton, resolveActionButton}, key) => {
+   statusDetail, containsDeep, locateCartCheckout, locateSubmitButton, resolveActionButton}, key) => {
     const cart = location.host === 'cart.taobao.com';
     let choices = new WeakMap();
     const interactive = 'button, a, [role=button], #J_Go, #J_SmallSubmit, #submitOrder, input[type=submit], input';
@@ -203,19 +203,8 @@
         return {quickSubmit: true, total: tryReadOrderTotal()};
     }
 
-    function inspect(allowPresaleDisabled = false) {
-        if (status() !== (cart ? 'cart' : 'review')) return {error: '页面状态发生变化，请检查登录、库存和验证提示'};
-        const raw = cart ? readCart() : readOrder();
-        if (raw.error) return raw;
-        const rows = raw.rows || [];
-        const data = cart ? {items: raw.items} : raw;
-        if (cart) {
-            const keys = data.items.map(item => item.id + '/' + item.sku);
-            if (new Set(keys).size !== keys.length) return {error: 'duplicate'};
-            data.items.sort((a, b) => (a.id + '/' + a.sku).localeCompare(b.id + '/' + b.sku));
-        }
-        const found = cart ? locateCartCheckout(rows) : locateSubmitButton();
-        const checkoutInfo = {
+    function buildCheckoutInfo(found) {
+        return {
             state: found.state,
             source: found.source,
             count: found.count,
@@ -226,6 +215,87 @@
             keywordCount: found.keywordCount || 0,
             tagCounts: found.tagCounts || {},
         };
+    }
+
+    function deepElementFromPoint(doc, x, y) {
+        let hit = doc.elementFromPoint(x, y);
+        while (hit && hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === 'function') {
+            const inner = hit.shadowRoot.elementFromPoint(x, y);
+            if (!inner || inner === hit) break;
+            hit = inner;
+        }
+        return hit;
+    }
+
+    function computeClickPoint(el) {
+        if (!el || !el.isConnected) return null;
+        const doc = el.ownerDocument || document;
+        const inSubframe = doc !== document;
+        if (inSubframe) {
+            const frame = doc.defaultView?.frameElement;
+            if (!frame) return null;
+            const fr0 = frame.getBoundingClientRect();
+            const er0 = el.getBoundingClientRect();
+            const fwin = doc.defaultView;
+            if (fr0.top < 0 || fr0.bottom > window.innerHeight ||
+                er0.top < 0 || er0.bottom > (fwin?.innerHeight || window.innerHeight)) {
+                frame.scrollIntoView({block: 'center', inline: 'center'});
+                el.scrollIntoView({block: 'center', inline: 'center'});
+            }
+            const fr = frame.getBoundingClientRect();
+            const er = el.getBoundingClientRect();
+            if (er.width <= 0 || er.height <= 0) return null;
+            const x = fr.left + er.left + er.width / 2;
+            const y = fr.top + er.top + er.height / 2;
+            if (x < 0 || y < 0 || x > window.innerWidth || y > window.innerHeight) return null;
+            const hit = deepElementFromPoint(doc, er.left + er.width / 2, er.top + er.height / 2);
+            if (hit && !containsDeep(el, hit) && !containsDeep(hit, el)) return null;
+            return {x, y, subframe: true};
+        }
+        let rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return null;
+        if (rect.top < 0 || rect.left < 0 ||
+            rect.bottom > window.innerHeight || rect.right > window.innerWidth) {
+            el.scrollIntoView({block: 'center', inline: 'center'});
+            rect = el.getBoundingClientRect();
+        }
+        const x = rect.left + rect.width / 2;
+        const y = rect.top + rect.height / 2;
+        if (x < 0 || y < 0 || x > window.innerWidth || y > window.innerHeight) return null;
+        const hit = deepElementFromPoint(document, x, y);
+        if (!hit || (!containsDeep(el, hit) && !containsDeep(hit, el))) return null;
+        return {x, y, subframe: false};
+    }
+
+    function parseCentsStrict(raw) {
+        if (typeof raw !== 'string') return null;
+        const m = raw.trim().match(/^(\d+)(?:\.(\d{1,2}))?$/);
+        if (!m) return null;
+        const cents = Number(m[1]) * 100 + Number((m[2] || '').padEnd(2, '0'));
+        return Number.isSafeInteger(cents) && cents > 0 ? cents : null;
+    }
+
+    function isLoggedInDom() {
+        const text = document.body?.innerText || '';
+        return !/请登录|请先登录|扫码登录|密码登录|安全验证/.test(text) &&
+            (text.includes('退出登录') ||
+             !!document.querySelector('.site-nav-login-info-nick')?.getClientRects().length);
+    }
+
+    function inspect(allowPresaleDisabled = false) {
+        const det = statusDetail();
+        if (det.state !== (cart ? 'cart' : 'review')) return {error: '页面状态发生变化，请检查登录、库存和验证提示'};
+        const raw = cart ? readCart() : readOrder();
+        if (raw.error) return raw;
+        const rows = raw.rows || [];
+        const data = cart ? {items: raw.items} : raw;
+        if (cart) {
+            const keys = data.items.map(item => item.id + '/' + item.sku);
+            if (new Set(keys).size !== keys.length) return {error: 'duplicate'};
+            data.items.sort((a, b) => (a.id + '/' + a.sku).localeCompare(b.id + '/' + b.sku));
+        }
+        const found = cart ? locateCartCheckout(rows) : (det.foundSubmit || locateSubmitButton(false));
+        const checkoutInfo = buildCheckoutInfo(found);
         if (cart) {
             if (found.state === 'missing') return {error: 'checkout-missing', checkout: checkoutInfo};
             if (found.state === 'ambiguous') return {error: 'checkout-ambiguous', checkout: checkoutInfo};
@@ -322,6 +392,75 @@
         pending = null;
         window.__secKillReleased = true;
         return true;
+    };
+
+    window.secKillDisarm = token => {
+        if (token !== key) return false;
+        pending = null;
+        return true;
+    };
+
+    // 合并到点复核购物车、登录态校验、结算按钮定位、点击许可签发与坐标计算为单次往返。
+    window.secKillCartReady = (token, expected, ttl) => {
+        if (token !== key || !cart || used || released || window.__secKillReleased) return null;
+        const det = statusDetail('waiting');
+        if (det.state !== 'cart') return {state: det.state};
+        if (!isLoggedInDom()) return {state: 'cart', loggedIn: false};
+        const raw = readCart();
+        if (raw.error) return {state: 'cart', loggedIn: true, ...raw};
+        const items = raw.items;
+        const keys = items.map(item => item.id + '/' + item.sku);
+        if (new Set(keys).size !== keys.length) return {state: 'cart', loggedIn: true, error: 'duplicate'};
+        items.sort((a, b) => (a.id + '/' + a.sku).localeCompare(b.id + '/' + b.sku));
+        const found = locateCartCheckout(raw.rows || []);
+        const checkoutInfo = buildCheckoutInfo(found);
+        if (found.state === 'missing')
+            return {state: 'cart', loggedIn: true, error: 'checkout-missing', checkout: checkoutInfo};
+        if (found.state === 'ambiguous')
+            return {state: 'cart', loggedIn: true, error: 'checkout-ambiguous', checkout: checkoutInfo};
+        if (found.state === 'disabled')
+            return {state: 'cart', loggedIn: true, error: 'checkout-disabled', checkout: checkoutInfo};
+        frozen = true;
+        const data = {items};
+        let point = null;
+        let armed = false;
+        if (expected && ttl > 0 && !pending && found.button &&
+            JSON.stringify(data) === JSON.stringify(expected)) {
+            point = computeClickPoint(found.button);
+            if (point) {
+                attachWindow(found.button.ownerDocument?.defaultView);
+                pending = {button: found.button, data: JSON.stringify(expected), start: Date.now(), ttl};
+                armed = true;
+            }
+        }
+        return {state: 'cart', loggedIn: true, items, checkout: checkoutInfo, armed, point};
+    };
+
+    // 合并确认订单页状态轮询、按钮就绪定位、轻量实付读取、上限预检、许可签发与坐标计算为单次往返。
+    window.secKillReviewProbe = (token, currentPhase, allowArm, ttl, limitCents) => {
+        if (token !== key || cart || used || released || window.__secKillReleased) return null;
+        const det = statusDetail(currentPhase || 'checkout');
+        if (det.state !== 'review') return {state: det.state};
+        const found = det.foundSubmit || locateSubmitButton(false);
+        const checkoutInfo = buildCheckoutInfo(found);
+        if (found.state !== 'ready') {
+            return {state: 'review', error: 'submit-' + found.state, checkout: checkoutInfo};
+        }
+        const total = tryReadOrderTotal();
+        const data = {quickSubmit: true, total};
+        let point = null;
+        let armed = false;
+        const parsedCents = total ? parseCentsStrict(total) : null;
+        const overLimit = parsedCents !== null && limitCents > 0 && parsedCents > limitCents;
+        if (allowArm && !overLimit && ttl > 0 && !pending && found.button) {
+            point = computeClickPoint(found.button);
+            if (point) {
+                attachWindow(found.button.ownerDocument?.defaultView);
+                pending = {button: found.button, data: JSON.stringify(data), start: Date.now(), ttl};
+                armed = true;
+            }
+        }
+        return {state: 'review', quickSubmit: true, total, checkout: checkoutInfo, armed, point};
     };
 
     // Python 只向本任务的当前文档签发一次很短的点击许可。滚动、悬浮或鼠标按下

@@ -1868,6 +1868,261 @@ class ScheduledCartTest(CartFixture):
         self.assertEqual(self.actions.count(("submit",)), 0)
         self.assertEqual(self.actions[0], self.checkout[0])
 
+    def test_long_countdown_silent_presync_updates_offset_without_clock_jump_halt(self):
+        """长倒计时（>3分钟）在距开抢 60-105s 静默复校并平滑更新大偏移，不误触发时钟跳变中止，且不访问外网。"""
+        from seckill.core.clock import SyncResult
+
+        class OfflineRealClock(Clock):
+            def __init__(self, start_dt):
+                super().__init__()
+                self.elapsed = 0.0
+                self.start = start_dt
+                self.probe_calls = 0
+
+            def seconds_until(self, target):
+                with self._lock:
+                    offset = self._offset
+                return (target - self.start).total_seconds() - self.elapsed - offset
+
+            def pause(self, seconds):
+                self.elapsed += seconds
+
+            def probe_ntp(self, *args, **kwargs):
+                self.probe_calls += 1
+                # 模拟启动时未采信（0ms），临开抢复校发现 +2.5s 偏移（超过 1s 跳变阈值）且低延迟 24ms
+                return SyncResult(True, 2500.0, "ntp.mock", 24.0, "NTP 校时成功", degraded=False)
+
+        self.clock = OfflineRealClock(datetime(2026, 12, 28, 19, 55, 0, tzinfo=BEIJING))
+        self.task.target_time = self.clock.start + timedelta(seconds=240)
+        orig_pause = self.clock.pause
+
+        def pause_with_thread_yield(checkout_self, seconds):
+            orig_pause(seconds)
+            if self.clock.probe_calls:
+                import time as _t
+                _t.sleep(0.005)
+
+        with patch.object(ScheduledCheckout, "_pause", pause_with_thread_yield):
+            status = self.drive(
+                ("标签页读取商品", self.select),
+                ("确认任务明细", self.authorize_default_address),
+            )
+        self.assertEqual(status, TaskStatus.SUCCEEDED, self.messages())
+        self.assertEqual(self.clock.probe_calls, 1)
+        self.assertAlmostEqual(self.clock.offset_ms, 2500.0, places=1)
+        # 原目标 240s，复校 +2.5s 后应在 elapsed == 237.5s 到点触发
+        self.assertAlmostEqual(self.clock.elapsed, 237.5, delta=0.5)
+        self.assertNotIn("系统时间发生变化", self.messages())
+        self.assertIn("ntp.mock", self.messages())
+        self.assertEqual(self.actions, self.submitted)
+
+    def test_long_countdown_silent_presync_ignores_high_rtt_degraded_sample(self):
+        """临开抢静默复校遇高延迟降级样本时保留既有低延迟偏移，不阻塞、不污染时钟。"""
+        from seckill.core.clock import SyncResult
+
+        class OfflineRealClock(Clock):
+            def __init__(self, start_dt):
+                super().__init__()
+                self.elapsed = 0.0
+                self.start = start_dt
+                self.probe_calls = 0
+                self.apply_resync(SyncResult(True, 3.0, "ntp.good", 26.0, "ok"), prefer_better=False)
+
+            def seconds_until(self, target):
+                with self._lock:
+                    offset = self._offset
+                return (target - self.start).total_seconds() - self.elapsed - offset
+
+            def pause(self, seconds):
+                self.elapsed += seconds
+
+            def probe_ntp(self, *args, **kwargs):
+                self.probe_calls += 1
+                return SyncResult(False, 0.0, "ntp.slow", 578.0, "网络高延迟", degraded=True)
+
+        self.clock = OfflineRealClock(datetime(2026, 12, 28, 19, 55, 0, tzinfo=BEIJING))
+        self.task.target_time = self.clock.start + timedelta(seconds=240)
+        orig_pause = self.clock.pause
+
+        def pause_with_thread_yield(checkout_self, seconds):
+            orig_pause(seconds)
+            if self.clock.probe_calls:
+                import time as _t
+                _t.sleep(0.005)
+
+        with patch.object(ScheduledCheckout, "_pause", pause_with_thread_yield):
+            status = self.drive(
+                ("标签页读取商品", self.select),
+                ("确认任务明细", self.authorize_default_address),
+            )
+        self.assertEqual(status, TaskStatus.SUCCEEDED, self.messages())
+        self.assertEqual(self.clock.probe_calls, 1)
+        self.assertAlmostEqual(self.clock.offset_ms, 3.0, places=1)
+        self.assertEqual(self.clock.source, "ntp.good")
+        self.assertEqual(self.actions, self.submitted)
+
+    def test_order_page_delayed_dynamic_button_captured_well_under_500ms_step(self):
+        """确认订单页延迟动态渲染「立即支付」按钮时，高频检测在几十毫秒内捕获（远低于旧 500ms 步长）。"""
+        self.routes[ORDER] = """<!doctype html><meta charset=utf-8>
+            <h2>确认订单</h2><p>实付款 ￥19.90</p>
+            <div id="mount"></div><section></section>
+            <script>
+            window.mountPayButton = () => {
+                const btn = document.createElement('div');
+                btn.className = 'btn--payNow';
+                btn.textContent = '立即支付';
+                btn.onclick = () => {
+                    recordAction('submit');
+                    document.querySelector('section').innerText = '""" + RECEIPT + """';
+                };
+                document.querySelector('#mount').appendChild(btn);
+            };
+            </script>"""
+        orig_pause = self.clock.pause
+        mounted = {"done": False, "at": 0.0}
+        poll_steps = []
+
+        def mount_after_80ms(checkout_self, seconds):
+            if checkout_self.phase == "checkout":
+                poll_steps.append(seconds)
+            orig_pause(seconds)
+            if checkout_self.phase == "checkout" and not mounted["done"] and self.clock.elapsed >= 20.08:
+                mounted["done"] = True
+                mounted["at"] = self.clock.elapsed
+                checkout_self.page.evaluate("window.mountPayButton()")
+
+        with patch.object(ScheduledCheckout, "_pause", mount_after_80ms):
+            status = self.drive(
+                ("标签页读取商品", self.select),
+                ("确认任务明细", self.authorize_default_address),
+            )
+        self.assertEqual(status, TaskStatus.SUCCEEDED, self.messages())
+        self.assertEqual(self.actions, self.submitted)
+        self.assertTrue(mounted["done"])
+        # 验证关键窗口轮询步长为 20ms 级，且在按钮挂载后极短时间内捕获（远低于旧 500ms）
+        self.assertTrue(poll_steps)
+        self.assertTrue(all(step <= 0.025 for step in poll_steps), poll_steps)
+        self.assertLessEqual(self.clock.elapsed - mounted["at"], 0.05)
+
+    def test_order_page_realtime_delayed_render_and_merged_click_latency(self):
+        """真实计时下：确认页延迟 80ms 渲染立即支付按钮，合并链路在远低于旧 ~690ms 的时间内完成定位并提交一次。"""
+        import time as _t
+
+        self.routes[ORDER] = """<!doctype html><meta charset=utf-8>
+            <h2>确认订单</h2><p>实付款 ￥19.90</p>
+            <div id="mount"></div><section></section>
+            <script>
+            setTimeout(() => {
+                const btn = document.createElement('div');
+                btn.className = 'btn--payNow';
+                btn.textContent = '立即支付';
+                btn.onclick = () => {
+                    recordAction('submit');
+                    document.querySelector('section').innerText = '""" + RECEIPT + """';
+                };
+                document.querySelector('#mount').appendChild(btn);
+            }, 80);
+            </script>"""
+        orig_pause = self.clock.pause
+        t_entered = [0.0]
+        t_submitted = [0.0]
+
+        def hybrid_pause(checkout_self, seconds):
+            orig_pause(seconds)
+            if checkout_self.phase == "checkout":
+                checkout_self.page.wait_for_timeout(seconds * 1000)
+
+        def on_event(event):
+            if "已进入确认订单页" in event.message and not t_entered[0]:
+                t_entered[0] = _t.monotonic()
+            elif "已点击提交订单" in event.message and not t_submitted[0]:
+                t_submitted[0] = _t.monotonic()
+
+        self.bus.subscribe(on_event)
+        with patch.object(ScheduledCheckout, "_pause", hybrid_pause):
+            status = self.drive(
+                ("标签页读取商品", self.select),
+                ("确认任务明细", self.authorize_default_address),
+            )
+        self.assertEqual(status, TaskStatus.SUCCEEDED, self.messages())
+        self.assertEqual(self.actions, self.submitted)
+        self.assertGreater(t_entered[0], 0.0)
+        self.assertGreater(t_submitted[0], t_entered[0])
+        elapsed_ms = (t_submitted[0] - t_entered[0]) * 1000
+        # 80ms 渲染延迟 + 高频捕获 + 合并点击，应远低于旧版 565ms + 127ms = 692ms
+        self.assertLess(elapsed_ms, 350.0, f"确认页捕获+点击耗时过长：{elapsed_ms:.1f}ms")
+
+    def test_merged_hot_path_scrolls_below_fold_buttons_and_preserves_stage_logs(self):
+        """合并链路下，位于视口下方的结算/立即支付按钮自动滚入并精准命中，且保留完整阶段日志。"""
+        self.routes[CART] = self.routes[CART].replace(
+            '<button id="checkout">结算</button>',
+            '<div style="height:1400px"></div><button id="checkout">结算</button>',
+        )
+        self.routes[ORDER] = """<!doctype html><meta charset=utf-8>
+            <h2>确认订单</h2><p>实付款 ￥19.90</p>
+            <div style="height:1400px"></div>
+            <div class="btn--payNow" onclick="done()">立即支付</div>
+            <section></section>
+            <script>
+            function done() {
+                recordAction('submit');
+                document.querySelector('section').innerText = '""" + RECEIPT + """';
+            }
+            </script>"""
+        with patch("seckill.adapters.taobao_scheduled.logger.info") as info_log:
+            status = self.drive(
+                ("标签页读取商品", self.select),
+                ("确认任务明细", self.authorize_default_address),
+            )
+        self.assertEqual(status, TaskStatus.SUCCEEDED, self.messages())
+        self.assertEqual(self.actions, self.submitted)
+        logged = "\n".join(str(call.args[0]) for call in info_log.call_args_list)
+        for marker in (
+            "淘宝定时任务已到点，开始复核购物车",
+            "淘宝到点复核购物车通过",
+            "淘宝已点击结算按钮",
+            "淘宝已进入确认订单页",
+            "淘宝确认订单页已定位提交按钮",
+            "淘宝已点击提交订单按钮",
+        ):
+            self.assertIn(marker, logged)
+
+    def test_merged_hot_path_dry_run_delayed_button_zero_submit_and_gate_stays_locked(self):
+        """演练模式下合并热路径同样快速捕获延迟按钮，不签发提交许可、零提交、不落盘。"""
+        self.task.taobao_mode = "dry-run"
+        self.routes[ORDER] = """<!doctype html><meta charset=utf-8>
+            <h2>确认订单</h2><p>实付款 ￥19.90</p>
+            <div id="mount"></div>
+            <script>
+            window.mountPayButton = () => {
+                const btn = document.createElement('div');
+                btn.id = 'payBtn';
+                btn.className = 'btn--payNow';
+                btn.textContent = '立即支付';
+                btn.onclick = () => recordAction('submit');
+                document.querySelector('#mount').appendChild(btn);
+            };
+            </script>"""
+        orig_pause = self.clock.pause
+        mounted = {"done": False}
+
+        def mount_after_60ms(checkout_self, seconds):
+            orig_pause(seconds)
+            if checkout_self.phase == "checkout" and not mounted["done"] and self.clock.elapsed >= 20.06:
+                mounted["done"] = True
+                checkout_self.page.evaluate("window.mountPayButton()")
+
+        with patch.object(ScheduledCheckout, "_pause", mount_after_60ms):
+            status = self.drive(
+                ("标签页读取商品", self.select),
+                ("确认任务明细", self.authorize_default_address),
+            )
+        self.assertEqual(status, TaskStatus.REHEARSED, self.messages())
+        self.assertLessEqual(self.clock.elapsed, 20.10)
+        self.page.click("#payBtn")
+        self.assertEqual(self.actions, self.checkout)
+        self.assertFalse(list(self.home.iterdir()))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

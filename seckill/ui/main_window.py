@@ -514,7 +514,10 @@ class MainWindow(QMainWindow):
         def work() -> None:
             result = self.clock.sync()
             if result.ok:
-                self.bus.emit(EventKind.CLOCK, str(result), "success")
+                level = "warning" if result.degraded else "success"
+                self.bus.emit(EventKind.CLOCK, str(result), level)
+            elif result.degraded:
+                self.bus.emit(EventKind.CLOCK, str(result), "warning")
             else:
                 self.bus.emit(
                     EventKind.CLOCK,

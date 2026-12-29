@@ -23,26 +23,45 @@
         }
         return false;
     };
-    const visible = el => {
-        if (!el || !el.isConnected) return false;
+    function checkAncestorChain(el, cache) {
+        if (!el || el.nodeType !== 1) return true;
+        if (cache && cache.has(el)) return cache.get(el);
+        if (el.matches?.('[hidden], [aria-hidden="true"]')) {
+            if (cache) cache.set(el, false);
+            return false;
+        }
         const win = el.ownerDocument?.defaultView || window;
-        const rects = [...el.getClientRects()];
-        if (!rects.some(r => r.width > 0 && r.height > 0)) return false;
-        if (closestDeep(el, '[hidden], [aria-hidden="true"]')) return false;
-        for (let node = el; node && node.nodeType === 1; node = parentDeep(node)) {
-            const style = win.getComputedStyle(node);
-            if (style.display === 'none' || style.visibility !== 'visible' || Number(style.opacity) === 0)
+        const style = win.getComputedStyle(el);
+        if (style.display === 'none' || style.visibility !== 'visible' || Number(style.opacity) === 0) {
+            if (cache) cache.set(el, false);
+            return false;
+        }
+        if (style.overflow === 'hidden' || style.overflowX === 'hidden' ||
+            style.overflowY === 'hidden' || style.overflow === 'clip') {
+            const box = el.getBoundingClientRect();
+            if (box.width === 0 || box.height === 0) {
+                if (cache) cache.set(el, false);
                 return false;
-            if (style.overflow === 'hidden' || style.overflowX === 'hidden' ||
-                style.overflowY === 'hidden' || style.overflow === 'clip') {
-                const box = node.getBoundingClientRect();
-                if (box.width === 0 || box.height === 0) return false;
             }
         }
-        const frame = win.frameElement;
-        if (frame && !visible(frame)) return false;
-        return true;
-    };
+        const parent = parentDeep(el);
+        let ok;
+        if (parent && parent.nodeType === 1) {
+            ok = checkAncestorChain(parent, cache);
+        } else {
+            const frame = win.frameElement;
+            ok = frame ? visibleWithCache(frame, cache) : true;
+        }
+        if (cache) cache.set(el, ok);
+        return ok;
+    }
+    function visibleWithCache(el, cache) {
+        if (!el || !el.isConnected) return false;
+        const rects = [...el.getClientRects()];
+        if (!rects.some(r => r.width > 0 && r.height > 0)) return false;
+        return checkAncestorChain(el, cache);
+    }
+    const visible = el => visibleWithCache(el, null);
     const compact = text => String(text || '').replace(/\s/g, '');
     const buttonText = el => (el?.innerText || el?.value || el?.getAttribute?.('aria-label') || '').trim();
     const checkout = /^(?:去|立即|领券|去领券|用券|合并)?结算(?:[（(]\d+[）)])?$/;
@@ -154,7 +173,11 @@
         if (presaleLabel.test(whole)) return 'presale';
         return '';
     }
-    function scanVisible(root, includeFrames = false) {
+    const quickCheckoutHint = /结算|开售|开抢|即将开始/;
+    const quickSubmitHint = /提交|结算|下单|付款|支付/;
+    const rawButtonHint = el => compact(el.textContent || el.value || el.getAttribute?.('aria-label') || '');
+
+    function scanElements(root, includeFrames = false, visCache = null) {
         const nodes = [];
         let iframes = 0;
         let shadows = 0;
@@ -166,7 +189,7 @@
                     shadows++;
                     stack.push(el.shadowRoot);
                 }
-                if (includeFrames && el.tagName === 'IFRAME' && visible(el)) {
+                if (includeFrames && el.tagName === 'IFRAME' && visibleWithCache(el, visCache)) {
                     try {
                         if (el.contentDocument) {
                             iframes++;
@@ -176,13 +199,10 @@
                         // 跨域 iframe 跳过
                     }
                 }
-                if (visible(el)) nodes.push(el);
+                nodes.push(el);
             }
         }
         return {nodes, iframes, shadows};
-    }
-    function allVisible(root) {
-        return scanVisible(root, false).nodes;
     }
     function collapseNested(entries) {
         const visited = new Set();
@@ -220,9 +240,13 @@
     function locateCartCheckout(selectedRows = []) {
         const itemRows = controls(document).map(rowFor).filter(Boolean);
         const inItemRow = el => itemRows.some(row => containsDeep(row, el));
+        const visCache = new WeakMap();
+        const {nodes} = scanElements(document, false, visCache);
         const raw = [];
-        for (const el of allVisible(document)) {
-            if (inItemRow(el) || isContainerGuard(el)) continue;
+        for (const el of nodes) {
+            if (el.id !== 'J_Go' && el.id !== 'J_SmallSubmit' && !quickCheckoutHint.test(rawButtonHint(el)))
+                continue;
+            if (!visibleWithCache(el, visCache) || inItemRow(el) || isContainerGuard(el)) continue;
             const kind = classifyCheckoutLabel(el);
             if (!kind) continue;
             const source = buttonSource(el, true);
@@ -256,14 +280,16 @@
         }
         return {state: 'ready', source: cand.source, count: 1, reason: 'none', button: cand.el};
     }
-    function keywordProbe(nodes) {
+    function keywordProbe(nodes, visCache = null) {
         const tagCounts = {};
         let keywordCount = 0;
         const allowedTags = new Set(['button', 'a', 'div', 'span', 'input']);
         for (const el of nodes) {
-            if (isContainerGuard(el)) continue;
             const isLeaf = !el.children?.length || el.matches?.('button, a, input');
             if (!isLeaf) continue;
+            const hint = rawButtonHint(el);
+            if (!hint || !quickSubmitHint.test(hint)) continue;
+            if (!visibleWithCache(el, visCache) || isContainerGuard(el)) continue;
             const raw = buttonText(el);
             if (!raw || raw.length > 30) continue;
             if (!/结算|提交|下单|付款|支付/.test(compact(raw))) continue;
@@ -275,9 +301,10 @@
         return {keywordCount, tagCounts};
     }
 
-    function locateSubmitButton() {
+    function locateSubmitButton(withProbe = false) {
         const pageText = compact(document.body?.innerText || '');
-        const {nodes, iframes, shadows} = scanVisible(document, true);
+        const visCache = new WeakMap();
+        const {nodes, iframes, shadows} = scanElements(document, true, visCache);
         const primary = [];
         const primaryTextOnly = [];
         const paySubmit = [];
@@ -285,7 +312,8 @@
         let cashierBlocked = false;
         const onOrderConfirm = orderConfirmHosts.includes(location.host);
         for (const el of nodes) {
-            if (isContainerGuard(el)) continue;
+            if (el.id !== 'submitOrder' && !quickSubmitHint.test(rawButtonHint(el))) continue;
+            if (!visibleWithCache(el, visCache) || isContainerGuard(el)) continue;
             const kind = classifySubmitLabel(el);
             if (!kind) continue;
             let source = buttonSource(el, false);
@@ -315,7 +343,7 @@
             : payCollapsed.length ? payCollapsed : payTextCollapsed;
         const meta = {iframes, shadows, cashierBlocked};
         if (!candidates.length) {
-            const probe = keywordProbe(nodes);
+            const probe = withProbe ? keywordProbe(nodes, visCache) : {keywordCount: 0, tagCounts: {}};
             return {state: 'missing', source: 'none', count: 0,
                     reason: cashierBlocked ? 'cashier-blocked' : 'not-found', button: null, ...meta, ...probe};
         }
@@ -451,8 +479,9 @@
         return '';
     }
 
-    function status() {
-        if (!document.body) return 'loading';
+    function statusDetail(currentPhase = null) {
+        if (currentPhase !== null) phase = currentPhase;
+        if (!document.body) return {state: 'loading', foundSubmit: null};
         const text = compact(document.body.innerText);
         if (phase === 'result') {
             const hasCashierFrame = [...document.querySelectorAll('iframe[src*="alipay.com"],iframe[src*="cashier"]')]
@@ -460,58 +489,69 @@
             const hasCashierModal = [...document.querySelectorAll('[role="dialog"],[class*="modal" i],[class*="dialog" i],[class*="cashier" i]')]
                 .some(el => visible(el) && cashierModalText.test(compact(el.innerText || '')));
             if (hasCashierFrame || hasCashierModal || cashierScreenText.test(text))
-                return 'cashier';
+                return {state: 'cashier', foundSubmit: null};
         }
         if (/安全验证|滑块验证|请完成验证|访问受限|访问过于频繁|验证码|操作频繁|风控|请稍后再试/.test(text) ||
             [...document.querySelectorAll('iframe[src*="captcha"],iframe[src*="punish"],#nocaptcha')].some(visible))
-            return 'challenge';
+            return {state: 'challenge', foundSubmit: null};
         if (/请(?:先|重新)?登[录陆]|未登录|扫码登录|密码登录|登录已?(?:失效|过期|超时)/.test(text) ||
             [...document.querySelectorAll('iframe[src*="login.taobao.com"],input[type=password]')].some(visible))
-            return 'login';
-        if (phase === 'result' && /订单提交失败|下单失败|订单创建失败/.test(text)) return 'failed';
+            return {state: 'login', foundSubmit: null};
+        if (phase === 'result' && /订单提交失败|下单失败|订单创建失败/.test(text))
+            return {state: 'failed', foundSubmit: null};
         if (orderNumber.test(text)) {
             // 只认本次提交之后出现的回执，不从帮助文案或历史列表推断成功。
             const confirmation = document.body.innerText.split('\n').some(line => receipt.test(compact(line)));
             if (phase === 'result' && confirmation && location.host !== 'cart.taobao.com' &&
-                !/历史订单|订单列表|全部订单/.test(text)) return 'receipt';
-            return 'unknown';
+                !/历史订单|订单列表|全部订单/.test(text)) return {state: 'receipt', foundSubmit: null};
+            return {state: 'unknown', foundSubmit: null};
         }
         if (location.host === 'cart.taobao.com') {
-            if (checkedOut && !text.includes('提交订单')) return 'loading';
-            if (/购物车(?:里|内)?(?:还是|是|为)?空(?:空如也|的)?|购物车暂无商品/.test(text)) return 'empty';
+            if (checkedOut && !text.includes('提交订单')) return {state: 'loading', foundSubmit: null};
+            if (/购物车(?:里|内)?(?:还是|是|为)?空(?:空如也|的)?|购物车暂无商品/.test(text))
+                return {state: 'empty', foundSubmit: null};
             if (!checkedOut) {
                 const items = controls(document).map(itemFor).filter(Boolean);
-                if (items.length && items.every(item => item.unavailable)) return 'stock';
-                if (items.length && (text.includes('结算') || locateCartCheckout().state !== 'missing')) return 'cart';
-                return 'unknown';
+                if (items.length && items.every(item => item.unavailable))
+                    return {state: 'stock', foundSubmit: null};
+                if (items.length && (text.includes('结算') || locateCartCheckout().state !== 'missing'))
+                    return {state: 'cart', foundSubmit: null};
+                return {state: 'unknown', foundSubmit: null};
             }
         }
-        if (unavailable.test(text)) return 'stock';
-        const checks = reviewChecks(text);
+        if (unavailable.test(text)) return {state: 'stock', foundSubmit: null};
+        const checks = reviewChecks(text, false);
         if (installScheduled) {
-            if (!checks.submitCue) return 'unknown';
-            return 'review';
+            if (!checks.submitCue) return {state: 'unknown', foundSubmit: checks.foundSubmit};
+            return {state: 'review', foundSubmit: checks.foundSubmit};
         }
-        if (!checks.amount || !checks.header || !checks.item || !checks.submitCue) return 'unknown';
+        if (!checks.amount || !checks.header || !checks.item || !checks.submitCue)
+            return {state: 'unknown', foundSubmit: checks.foundSubmit};
         if (!reviewedAmount) reviewedAmount = checks.amount;
-        return reviewedAmount === checks.amount ? 'review' : 'changed';
+        return {state: reviewedAmount === checks.amount ? 'review' : 'changed', foundSubmit: checks.foundSubmit};
     }
 
-    function reviewChecks(text) {
+    function status() {
+        return statusDetail().state;
+    }
+
+    function reviewChecks(text, withProbe = false) {
+        const foundSubmit = locateSubmitButton(withProbe);
+        if (installScheduled) {
+            const submitCue = foundSubmit.state === 'ready' || foundSubmit.state === 'ambiguous';
+            return {amount: '', header: true, item: true, submitCue, foundSubmit};
+        }
         const amount = text.match(total)?.join('|') || '';
         const header = /确认订单|核对订单|收货地址|订单信息|订单明细|付款明细/.test(text);
         const item = /商品信息|商品明细|商品清单|宝贝|数量|规格|小计|共\d+件/.test(text) ||
             [...document.querySelectorAll('a[href*="item.taobao.com"], a[href*="detail.tmall.com"]')].some(visible);
-        const foundSubmit = locateSubmitButton();
-        const submitCue = installScheduled
-            ? (foundSubmit.state === 'ready' || foundSubmit.state === 'ambiguous')
-            : (foundSubmit.state !== 'missing' || /提交订单|确认提交/.test(text));
+        const submitCue = foundSubmit.state !== 'missing' || /提交订单|确认提交/.test(text);
         return {amount, header, item, submitCue, foundSubmit};
     }
 
     window.secKillReviewDiagnostic = () => {
         if (!document.body) return {missing: ['body'], submit: null};
-        const checks = reviewChecks(compact(document.body.innerText));
+        const checks = reviewChecks(compact(document.body.innerText), true);
         const missing = [];
         if (!installScheduled) {
             if (!checks.amount) missing.push('amount');
@@ -537,8 +577,7 @@
     };
 
     window.secKillStatus = current => {
-        phase = current;
-        const state = status();
+        const state = statusDetail(current).state;
         if (current === 'start' && state === 'cart') phase = 'cart';
         if (current === 'checkout' && state === 'review') phase = 'review';
         return state;
@@ -546,7 +585,7 @@
 
     if (installScheduled) {
         installScheduled({visible, disabled, disabledReason, compact, checkout, submit, boxes,
-                          controls, rowFor, itemFor, status, containsDeep,
+                          controls, rowFor, itemFor, status, statusDetail, containsDeep,
                           locateCartCheckout, locateSubmitButton, resolveActionButton});
         return;
     }

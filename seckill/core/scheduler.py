@@ -22,6 +22,11 @@ logger = get_logger(__name__)
 
 #: 提前多少秒进入「临战」状态（此时开始高频倒计时）
 FINAL_STRETCH = 5.0
+#: 倒计时超过该时长时，临开抢前自动执行一次静默低延迟 NTP 复校
+_PRESYNC_MIN_COUNTDOWN = 180.0
+#: 静默复校触发窗口（距目标时间 60–105 秒）
+_PRESYNC_WINDOW_MIN = 60.0
+_PRESYNC_WINDOW_MAX = 105.0
 
 
 class SeckillScheduler(threading.Thread):
@@ -245,11 +250,54 @@ class SeckillScheduler(threading.Thread):
     def _wait_until(self, target) -> bool:
         """等到目标时刻。返回 False 表示被中止。"""
         last_emit = 0.0
+        initial_remain = self.clock.seconds_until(target)
+        presync_eligible = (
+            initial_remain > _PRESYNC_MIN_COUNTDOWN
+            and isinstance(self.clock, Clock)
+        )
+        presync_started = False
+        presync_done = threading.Event()
+        presync_holder: list[object] = []
+
+        def _bg_presync() -> None:
+            try:
+                presync_holder.append(self.clock.probe_ntp())
+            except Exception:  # noqa: BLE001 - 静默复校失败不影响倒计时
+                pass
+            finally:
+                presync_done.set()
+
+        presync_applied = False
         while not self._stopped():
+            if presync_started and not presync_applied and presync_done.is_set():
+                presync_applied = True
+                if presync_holder:
+                    res = presync_holder[0]
+                    updated, delta = self.clock.apply_resync(res, prefer_better=True)
+                    if updated:
+                        logger.info(
+                            "临开抢静默 NTP 复校已更新：%s 偏移 %+.1f ms（变化 %+.1f ms）往返 %.1f ms",
+                            res.source, res.offset_ms, delta * 1000, res.rtt_ms,
+                        )
+                        self.bus.emit(EventKind.CLOCK, str(res), "success")
+                    else:
+                        logger.info(
+                            "临开抢静默 NTP 复校未更新，沿用当前时钟（源 %s 往返 %.1f ms）",
+                            res.source or "none", res.rtt_ms,
+                        )
+
             remain = self.clock.seconds_until(target)
             if remain <= 0:
                 self.bus.emit(EventKind.COUNTDOWN, "", "info", seconds=0.0)
                 return True
+
+            if (
+                presync_eligible
+                and not presync_started
+                and _PRESYNC_WINDOW_MIN <= remain <= _PRESYNC_WINDOW_MAX
+            ):
+                presync_started = True
+                threading.Thread(target=_bg_presync, daemon=True, name="clock-presync").start()
 
             now = time.monotonic()
             if now - last_emit >= 0.05:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import secrets
+import threading
 import time
 from math import ceil
 from time import monotonic
@@ -22,6 +23,25 @@ logger = get_logger(__name__)
 _RESOURCES = resource_dir() / "config/platforms"
 _LATE_SECONDS = 2
 _REVIEW_WAIT_MAX = 25
+_PRESYNC_MIN_COUNTDOWN = 180.0
+_PRESYNC_WINDOW_MIN = 60.0
+_PRESYNC_WINDOW_MAX = 105.0
+_PRESALE_POLL_INTERVAL = 0.025
+_REVIEW_FAST_WINDOW = 4.0
+_REVIEW_FAST_INTERVAL = 0.02
+_REVIEW_MED_WINDOW = 8.0
+_REVIEW_SLOW_WINDOW = 12.0
+
+
+def _review_poll_interval(elapsed: float) -> float:
+    """点击结算后前 4 秒高频轻量检测（20ms），之后温和回落以兼顾速度与 CPU。"""
+    if elapsed < _REVIEW_FAST_WINDOW:
+        return _REVIEW_FAST_INTERVAL
+    if elapsed < _REVIEW_MED_WINDOW:
+        return 0.1
+    if elapsed < _REVIEW_SLOW_WINDOW:
+        return 0.3
+    return 0.5
 _REVIEW_MISSING_LABELS = {
     "body": "页面正文",
     "amount": "实付款",
@@ -450,41 +470,158 @@ class ScheduledCheckout(_CartCheckout):
                 return cart, decision
             self._pause(0.5)
 
-    def _await_ready_cart(self, cart: dict) -> dict | None:
+    def _cart_error(self, data: Any) -> _CartReadError:
+        code = data.get("error") if isinstance(data, dict) else None
+        message = _CART_ERRORS.get(code) if isinstance(code, str) else None
+        if code == "item" and message:
+            message += _field_diagnostic(data.get("fields"))
+        elif code in {"checkout-missing", "checkout-disabled", "checkout-ambiguous", "checkout"} and message:
+            diag = _checkout_diagnostic(data.get("checkout"))
+            if diag:
+                message += "。本机诊断：" + diag
+        return _CartReadError(message or "购物车页面发生变化，请等待页面加载完成",
+                              code if isinstance(code, str) else "")
+
+    def _await_ready_cart(self, cart: dict) -> tuple[dict | None, dict | None]:
+        state_errors = {
+            "login": "淘宝登录已失效，请重新登录",
+            "empty": "购物车为空",
+            "challenge": "淘宝要求验证或限制访问，请在官网自行处理",
+            "stock": "商品已失效、库存不足或无法配送",
+            "changed": "订单金额已变化",
+            "cashier": "意外跳转至收银台，请到淘宝核对订单",
+        }
+        first_try = True
         while True:
             remaining = self._tick()
-            if self._decision()["state"] != "authorized":
+            if not first_try and self._decision()["state"] != "authorized":
                 raise _Halt("授权已失效")
+            first_try = False
+            if not self.adapter.is_cart(self.page.url):
+                raise _Halt("无法确认购物车和登录状态")
+            if any(marker in self.page.url for marker in self.adapter.meta["block_markers"]):
+                raise _Halt(state_errors["challenge"])
+            interval = min(1.5, self.deadline - monotonic(), _LATE_SECONDS + remaining)
+            ttl = int(interval * 1000)
+            if ttl <= 0:
+                raise _Halt("点击前已超时")
             try:
-                current, checkout = self._cart()
-            except _CartReadError as exc:
+                data = self.page.evaluate(
+                    "args => window.secKillCartReady?.(...args) || null",
+                    [self.key, cart, ttl],
+                )
+            except Error:
+                if self.page.is_closed():
+                    raise
+                data = None
+            if not isinstance(data, dict):
+                try:
+                    current, checkout = self._cart()
+                except _CartReadError as exc:
+                    if exc.code == "checkout-disabled" and remaining > -_LATE_SECONDS:
+                        wait = min(_PRESALE_POLL_INTERVAL, _LATE_SECONDS + remaining, self.deadline - monotonic())
+                        if wait > 0:
+                            self._pause(wait)
+                            continue
+                    raise _Halt(f"到点复核失败：{exc}") from None
+                if current != cart:
+                    raise _Halt("到点复核时商品、SKU 或数量已变化")
+                diag = _checkout_diagnostic(checkout)
+                logger.info("淘宝到点复核购物车通过%s", f"：{diag}" if diag else "")
+                return checkout, None
+
+            state = data.get("state")
+            if state in state_errors:
+                raise _Halt(state_errors[state])
+            if state in {"loading", "unknown"}:
+                raise _Halt("到点复核失败：购物车尚未加载完整或页面结构已变化")
+            if state != "cart" or not data.get("loggedIn"):
+                raise _Halt("无法确认购物车和登录状态")
+            if data.get("error") or not data.get("items"):
+                exc = self._cart_error(data)
                 if exc.code == "checkout-disabled" and remaining > -_LATE_SECONDS:
-                    wait = min(0.1, _LATE_SECONDS + remaining, self.deadline - monotonic())
+                    wait = min(_PRESALE_POLL_INTERVAL, _LATE_SECONDS + remaining, self.deadline - monotonic())
                     if wait > 0:
                         self._pause(wait)
                         continue
                 raise _Halt(f"到点复核失败：{exc}") from None
+            current = {"items": data["items"]}
             if current != cart:
                 raise _Halt("到点复核时商品、SKU 或数量已变化")
+            checkout = data.get("checkout") if isinstance(data.get("checkout"), dict) else None
+            point = data.get("point") if data.get("armed") and isinstance(data.get("point"), dict) else None
             diag = _checkout_diagnostic(checkout)
             logger.info("淘宝到点复核购物车通过%s", f"：{diag}" if diag else "")
-            return checkout
+            return checkout, point
 
     def _countdown(self) -> None:
         self.phase = "waiting"
         self.deadline = self.started + self.initial_remaining + self.timeout
+        start_remaining = self.clock.seconds_until(self.target)
         logger.info("淘宝定时任务已授权，进入倒计时（mode=%s，剩余约 %d 秒）",
-                    "auto" if self.auto else "dry-run", max(0, ceil(self.clock.seconds_until(self.target))))
+                    "auto" if self.auto else "dry-run", max(0, ceil(start_remaining)))
         self.set_phase(TaskStatus.WAITING, "已授权，等待自动结算。可在本机核对页取消。")
+        presync_eligible = (
+            start_remaining > _PRESYNC_MIN_COUNTDOWN
+            and isinstance(self.clock, Clock)
+        )
+        presync_started = False
+        presync_applied = False
+        presync_done = threading.Event()
+        presync_holder: list[Any] = []
+        brought_front = False
+
+        def _bg_presync() -> None:
+            try:
+                presync_holder.append(self.clock.probe_ntp())
+            except Exception:  # noqa: BLE001 - 静默复校异常不影响倒计时
+                pass
+            finally:
+                presync_done.set()
+
         while True:
+            if presync_started and not presync_applied and presync_done.is_set():
+                presync_applied = True
+                if presync_holder:
+                    res = presync_holder[0]
+                    updated, delta = self.clock.apply_resync(res, prefer_better=True)
+                    if updated:
+                        # 平滑同步基准，避免把本程序主动校时误判为系统时钟跳变。
+                        self.initial_remaining -= delta
+                        self.deadline -= delta
+                        logger.info(
+                            "淘宝临开抢静默 NTP 复校已更新：%s 偏移 %+.1f ms（变化 %+.1f ms）往返 %.1f ms",
+                            res.source, res.offset_ms, delta * 1000, res.rtt_ms,
+                        )
+                        self.bus.emit(EventKind.CLOCK, str(res), "success")
+                    else:
+                        logger.info(
+                            "淘宝临开抢静默 NTP 复校未更新，沿用当前时钟（源 %s 往返 %.1f ms）",
+                            res.source or "none", res.rtt_ms,
+                        )
+
             remaining = self._tick()
+            if (
+                presync_eligible
+                and not presync_started
+                and _PRESYNC_WINDOW_MIN <= remaining <= _PRESYNC_WINDOW_MAX
+            ):
+                presync_started = True
+                logger.info("距目标时间约 %d 秒，后台启动静默低延迟 NTP 复校", ceil(remaining))
+                threading.Thread(target=_bg_presync, daemon=True, name="clock-presync").start()
+
             if self._decision(max(0, ceil(remaining)))["state"] != "authorized":
                 raise _Halt("授权已失效")
-            if self._state() != "cart":
+            if remaining <= 0:
+                self.bus.emit(EventKind.COUNTDOWN, seconds=0.0)
+                break
+            if not brought_front and remaining <= 2.0:
+                brought_front = True
+                with contextlib.suppress(Error):
+                    self.page.bring_to_front()
+            if remaining > 0.15 and self._state() != "cart":
                 raise _Halt("倒计时期间购物车页面已变化")
             self.bus.emit(EventKind.COUNTDOWN, seconds=max(0, remaining))
-            if remaining <= 0:
-                break
             remaining = self._tick()
             if remaining > 0:
                 self._pause(min(1, remaining))
@@ -503,47 +640,55 @@ class ScheduledCheckout(_CartCheckout):
         except OSError:
             raise _Halt("无法记录本次任务，已停止以防重复提交") from None
 
-    def _click(self, action: str, snapshot: dict) -> None:
-        self._tick()
-        if self._decision()["state"] != "authorized":
+    def _click(self, action: str, snapshot: dict, prearmed_point: dict | None = None) -> None:
+        remaining = self._tick()
+        if self.panel.is_closed() or self.panel.url != "about:blank":
+            raise StepInterrupted("已关闭本机核对页")
+        if prearmed_point is None and self._decision()["state"] != "authorized":
             raise _Halt("授权已失效")
         others = [p for p in self.page.context.pages if p != self.page and _host(p.url) in _ORDERS]
         if others:
             raise _Halt("存在其他淘宝订单页，无法确定本次结算页面")
-        self.page.bring_to_front()
-        remaining = self._tick()
         if remaining > 0:
             raise _Halt("系统时间回退，任务已停止")
-        interval = min(1.5, self.deadline - monotonic())
-        if action == "checkout":
-            interval = min(interval, _LATE_SECONDS + remaining)
-        ttl = int(interval * 1000)
-        if ttl <= 0:
-            raise _Halt("点击前已超时")
-        handle = self.page.evaluate_handle(
-            "args => window.secKillScheduled(...args)", [self.key, snapshot, ttl]
-        ).as_element()
-        if not handle:
-            raise _Halt("点击前页面或订单信息已变化")
-        self._tick()
-        self.phase = action
-        in_subframe = handle.evaluate("el => el.ownerDocument !== document")
-        if in_subframe:
-            point = handle.evaluate("""el => {
-                const frame = el.ownerDocument?.defaultView?.frameElement;
-                if (!frame) return null;
-                frame.scrollIntoView({block: 'center', inline: 'center'});
-                el.scrollIntoView({block: 'center', inline: 'center'});
-                const fr = frame.getBoundingClientRect();
-                const er = el.getBoundingClientRect();
-                if (er.width <= 0 || er.height <= 0) return null;
-                return {x: fr.left + er.left + er.width / 2, y: fr.top + er.top + er.height / 2};
-            }""")
-            if not isinstance(point, dict):
-                raise _Halt("点击前子框架按钮位置无效")
-            self.page.mouse.click(point["x"], point["y"])
+        if isinstance(prearmed_point, dict) and "x" in prearmed_point and "y" in prearmed_point:
+            self.phase = action
+            self.page.mouse.click(prearmed_point["x"], prearmed_point["y"])
         else:
-            handle.click(timeout=ttl, no_wait_after=True)
+            self.page.bring_to_front()
+            remaining = self._tick()
+            if remaining > 0:
+                raise _Halt("系统时间回退，任务已停止")
+            interval = min(1.5, self.deadline - monotonic())
+            if action == "checkout":
+                interval = min(interval, _LATE_SECONDS + remaining)
+            ttl = int(interval * 1000)
+            if ttl <= 0:
+                raise _Halt("点击前已超时")
+            handle = self.page.evaluate_handle(
+                "args => window.secKillScheduled(...args)", [self.key, snapshot, ttl]
+            ).as_element()
+            if not handle:
+                raise _Halt("点击前页面或订单信息已变化")
+            self._tick()
+            self.phase = action
+            in_subframe = handle.evaluate("el => el.ownerDocument !== document")
+            if in_subframe:
+                point = handle.evaluate("""el => {
+                    const frame = el.ownerDocument?.defaultView?.frameElement;
+                    if (!frame) return null;
+                    frame.scrollIntoView({block: 'center', inline: 'center'});
+                    el.scrollIntoView({block: 'center', inline: 'center'});
+                    const fr = frame.getBoundingClientRect();
+                    const er = el.getBoundingClientRect();
+                    if (er.width <= 0 || er.height <= 0) return null;
+                    return {x: fr.left + er.left + er.width / 2, y: fr.top + er.top + er.height / 2};
+                }""")
+                if not isinstance(point, dict):
+                    raise _Halt("点击前子框架按钮位置无效")
+                self.page.mouse.click(point["x"], point["y"])
+            else:
+                handle.click(timeout=ttl, no_wait_after=True)
         if action == "checkout":
             logger.info("淘宝已点击结算按钮（accepted=%s），等待确认订单页", self.accepted or "pending")
             self.set_phase(TaskStatus.FIRING, "已点击结算，正在等待淘宝确认订单页")
@@ -583,12 +728,22 @@ class ScheduledCheckout(_CartCheckout):
                     parts.append(submit_diag)
         return "本机诊断：" + "，".join(parts)
 
-    def _review(self, cart: dict, decision: dict) -> dict:
-        review_deadline = min(self.deadline, monotonic() + min(_REVIEW_WAIT_MAX, self.timeout))
+    def _review(self, cart: dict, decision: dict) -> tuple[dict, dict | None]:
+        review_started = monotonic()
+        review_deadline = min(self.deadline, review_started + min(_REVIEW_WAIT_MAX, self.timeout))
         entered_order = False
+        decision_checked_on_order = False
         last_state = "loading"
+        fatal = {
+            "login": "淘宝登录已失效，请重新登录",
+            "empty": "购物车为空",
+            "stock": "商品已失效、库存不足或无法配送",
+            "changed": "订单金额已变化",
+        }
+        probe: dict | None = None
         while True:
-            if monotonic() >= review_deadline:
+            now = monotonic()
+            if now >= review_deadline:
                 diag = self._review_wait_diagnostic(last_state)
                 if self.adapter.is_cart(self.page.url):
                     raise _Halt(f"等待确认订单页超时，页面仍停留在购物车，定时任务已停止。{diag}")
@@ -596,16 +751,52 @@ class ScheduledCheckout(_CartCheckout):
             self._tick()
             if self._follow_popup():
                 logger.info("淘宝结算后已切换到新打开的确认订单标签页")
-            if _host(self.page.url) not in _ORDERS:
+                with contextlib.suppress(Error):
+                    self.page.bring_to_front()
+            on_order = _host(self.page.url) in _ORDERS
+            if not on_order:
                 order_pages = [p for p in self.page.context.pages if p != self.page and _host(p.url) in _ORDERS]
                 if len(order_pages) > 1:
                     raise _Halt("存在多个淘宝订单页，无法确定本次结算页面")
-            try:
-                state = self._status()
-            except Error:
-                if self.page.is_closed():
-                    raise
-                state = "loading"
+            probe = None
+            if on_order:
+                if not entered_order:
+                    entered_order = True
+                    logger.info("淘宝已进入确认订单页，等待立即支付/立即结算/提交按钮就绪")
+                    self.set_phase(TaskStatus.FIRING, "已进入确认订单页，正在定位立即支付/提交按钮")
+                if not decision_checked_on_order:
+                    decision_checked_on_order = True
+                    if self._decision()["state"] != "authorized":
+                        raise _Halt("授权已失效")
+                if any(marker in self.page.url for marker in self.adapter.meta["block_markers"]):
+                    state = "challenge"
+                else:
+                    has_other_order = any(
+                        p != self.page and _host(p.url) in _ORDERS for p in self.page.context.pages
+                    )
+                    allow_arm = bool(self.auto and self.accepted == "checkout" and not has_other_order)
+                    ttl = int(min(1.5, max(0.0, self.deadline - monotonic())) * 1000)
+                    try:
+                        raw_probe = self.page.evaluate(
+                            "args => window.secKillReviewProbe?.(...args) || {state: 'loading'}",
+                            [self.key, self.phase, allow_arm, ttl, self.limit],
+                        )
+                    except Error:
+                        if self.page.is_closed():
+                            raise
+                        raw_probe = None
+                    if isinstance(raw_probe, dict):
+                        probe = raw_probe
+                        state = raw_probe.get("state", "loading")
+                    else:
+                        state = "loading"
+            else:
+                try:
+                    state = self._status()
+                except Error:
+                    if self.page.is_closed():
+                        raise
+                    state = "loading"
             if state == "challenge":
                 msg = "结算后页面出现安全验证/弹窗，已停止自动操作并保留浏览器。请在浏览器中手动处理，完成后关闭浏览器或点击「停止」"
                 raise _ManualHandoff(
@@ -620,24 +811,30 @@ class ScheduledCheckout(_CartCheckout):
                     "结算后进入支付/收银台，已停止自动操作并保留浏览器",
                     msg,
                 )
-            fatal = {
-                "login": "淘宝登录已失效，请重新登录",
-                "empty": "购物车为空",
-                "stock": "商品已失效、库存不足或无法配送",
-                "changed": "订单金额已变化",
-            }
             if state in fatal:
                 raise _Halt(fatal[state])
             last_state = state
-            on_order = _host(self.page.url) in _ORDERS
-            if on_order and not entered_order:
-                entered_order = True
-                logger.info("淘宝已进入确认订单页，等待立即支付/立即结算/提交按钮就绪")
-                self.set_phase(TaskStatus.FIRING, "已进入确认订单页，正在定位立即支付/提交按钮")
             if state == "review" and self.accepted == "checkout" and on_order:
                 break
-            self._pause(0.5)
-        raw_order = self._snapshot()
+            wait = min(_review_poll_interval(monotonic() - review_started), max(0.0, review_deadline - monotonic()))
+            if wait > 0:
+                self._pause(wait)
+
+        if isinstance(probe, dict) and (probe.get("quickSubmit") or probe.get("error")):
+            code = probe.get("error")
+            if isinstance(code, str) and code.startswith("submit-"):
+                diag = _button_diagnostic(probe.get("checkout"), label="提交按钮", include_context=True)
+                msg = "提交按钮缺失、不可用或有歧义"
+                if diag:
+                    msg += "。本机诊断：" + diag
+                raise _Halt(msg)
+            if code:
+                raise _Halt(str(code))
+            raw_order = probe
+            prearmed_point = probe.get("point") if probe.get("armed") and isinstance(probe.get("point"), dict) else None
+        else:
+            raw_order = self._snapshot()
+            prearmed_point = None
         submit_diag = _button_diagnostic(raw_order.get("checkout"), label="提交按钮", include_context=True)
         order = {"quickSubmit": True, "total": raw_order.get("total") or ""}
         if order["total"]:
@@ -648,11 +845,14 @@ class ScheduledCheckout(_CartCheckout):
                 order["total"] = ""
             else:
                 if total > self.limit:
+                    if prearmed_point is not None:
+                        with contextlib.suppress(Error):
+                            self.page.evaluate("key => window.secKillDisarm?.(key)", self.key)
                     raise _Halt("含运费实付款超过上限")
                 logger.info("淘宝确认订单页已定位提交按钮并通过实付上限检查（%s）", submit_diag)
         else:
             logger.info("淘宝确认订单页已定位提交按钮；实付金额未读出，按用户设置跳过明细核对（%s）", submit_diag)
-        return order
+        return order, prearmed_point
 
     def _receipt(self) -> OrderResult:
         self.phase = "result"
@@ -712,14 +912,19 @@ class ScheduledCheckout(_CartCheckout):
             self._prepare()
             cart, decision = self._authorize()
             self._countdown()
-            self._await_ready_cart(cart)
+            _, checkout_point = self._await_ready_cart(cart)
             if self.auto:
-                self._reserve()
-            self._click("checkout", cart)
-            order = self._review(cart, decision)
+                try:
+                    self._reserve()
+                except Exception:
+                    with contextlib.suppress(Error):
+                        self.page.evaluate("key => window.secKillDisarm?.(key)", self.key)
+                    raise
+            self._click("checkout", cart, prearmed_point=checkout_point)
+            order, submit_point = self._review(cart, decision)
             if not self.auto:
                 return OrderResult(False, "dom", "演练通过：已进入确认订单页并定位到提交按钮，未提交", {"rehearsed": True})
-            self._click("submit", order)
+            self._click("submit", order, prearmed_point=submit_point)
             return self._receipt()
         except _ManualHandoff as handoff:
             self._hold_browser_for_user(handoff.phase_message, handoff.log_message)
